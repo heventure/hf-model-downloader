@@ -1,0 +1,1809 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: http: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'" />
+  <title>HF Model Downloader</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f1f3f6;
+      --border: #e2e6ed;
+      --text: #15181e;
+      --text-muted: #5d6675;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --green: #15803d;
+      --green-soft: #ecfdf3;
+      --green-border: #bbf7d0;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
+      --radius: 14px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1117;
+        --surface: #171a23;
+        --surface-subtle: #1e2330;
+        --border: #2a3040;
+        --text: #eef1f6;
+        --text-muted: #9aa4b5;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --accent-soft: rgba(59, 130, 246, 0.14);
+        --green: #4ade80;
+        --green-soft: rgba(34, 197, 94, 0.12);
+        --green-border: rgba(74, 222, 128, 0.28);
+        --amber: #fbbf24;
+        --amber-soft: rgba(245, 158, 11, 0.12);
+        --amber-border: rgba(251, 191, 36, 0.28);
+        --red: #f87171;
+        --red-soft: rgba(239, 68, 68, 0.14);
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      height: 100%;
+      overflow: hidden;
+    }
+    body {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-header {
+      flex-shrink: 0;
+      height: 52px;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      -webkit-app-region: drag;
+      user-select: none;
+    }
+    body.platform-darwin .app-header {
+      padding-left: 86px;
+    }
+
+    .app-main {
+      flex: 1;
+      overflow-y: auto;
+      min-height: 0;
+    }
+
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 20px 20px 56px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #2563eb, #5b4df5);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      -webkit-app-region: no-drag;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .pill:hover { border-color: var(--accent); color: var(--text); }
+    .pill.active-green {
+      background: var(--green-soft);
+      border-color: var(--green-border);
+      color: var(--green);
+    }
+    .pill.active-blue {
+      background: var(--accent-soft);
+      border-color: transparent;
+      color: var(--accent);
+    }
+    .pill.warn {
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+      color: var(--amber);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .btn-green {
+      background: var(--green);
+      border-color: var(--green);
+      color: #fff;
+    }
+    .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+    .btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-muted);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      border-color: transparent;
+      color: var(--text);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+
+    .search-box {
+      display: flex;
+      gap: 10px;
+    }
+    .input {
+      width: 100%;
+      padding: 10px 13px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .search-meta {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--accent);
+      font-size: inherit;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .error-banner {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--red-soft);
+      color: var(--red);
+      font-size: 13px;
+    }
+
+    .model-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .model-title {
+      font-size: 18px;
+      font-weight: 700;
+      margin: 0 0 4px;
+      word-break: break-all;
+    }
+    .model-stats {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-muted);
+      align-items: center;
+    }
+
+    .mirror-banner {
+      border-radius: 11px;
+      padding: 11px 14px;
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .mirror-banner.found {
+      background: var(--green-soft);
+      border: 1px solid var(--green-border);
+    }
+    .mirror-banner.info {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .section-block { margin-bottom: 16px; }
+    .section-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .chip-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 8px;
+    }
+    .chip {
+      width: 100%;
+      min-width: 0;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 9px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
+      text-align: left;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .chip:hover { border-color: var(--accent); }
+    .chip.selected {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .chip span,
+    .chip small {
+      width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .chip span { font-weight: 600; }
+    .chip small {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+
+    .adapter-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface-subtle);
+      padding: 14px;
+      margin-bottom: 16px;
+    }
+    .adapter-card .chip {
+      background: var(--surface);
+    }
+    .adapter-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .adapter-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .adapter-device {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .adapter-warning {
+      margin: 8px 0 10px;
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: var(--amber);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .adapter-reason {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 12px;
+    }
+    .adapter-group { margin-bottom: 12px; }
+    .adapter-group:last-of-type { margin-bottom: 6px; }
+    .rec-tag {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green);
+      border: 1px solid var(--green-border);
+      margin-left: 6px;
+      vertical-align: middle;
+    }
+    .multi-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .extra-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .extra-toggle:hover { border-color: var(--accent); }
+    .adapter-foot {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 8px;
+    }
+
+    select.input-sm {
+      padding: 7px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    .download-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .download-summary {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .download-summary strong { font-size: 14px; }
+    .download-summary span { font-size: 12px; color: var(--text-muted); }
+
+    details.disclosure {
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: var(--surface-subtle);
+      margin-top: 12px;
+      overflow: hidden;
+    }
+    details.disclosure > summary {
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+    details.disclosure > summary::-webkit-details-marker { display: none; }
+    details.disclosure > summary::after {
+      content: "展开";
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+    details.disclosure[open] > summary::after { content: "收起"; }
+    .disclosure-body {
+      padding: 12px 14px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+
+    .file-toolbar {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+      align-items: center;
+    }
+    .file-list {
+      max-height: 260px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+    }
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .file-row:last-child { border-bottom: none; }
+    .file-row:hover { background: var(--surface-subtle); }
+    .file-row label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      flex: 1;
+      min-width: 0;
+    }
+    .file-path {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .file-size { color: var(--text-muted); flex-shrink: 0; }
+
+    .markdown-body {
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--text);
+      word-wrap: break-word;
+    }
+    .markdown-body > *:first-child { margin-top: 0; }
+    .markdown-body > *:last-child { margin-bottom: 0; }
+    .markdown-body h1,
+    .markdown-body h2,
+    .markdown-body h3,
+    .markdown-body h4 {
+      margin: 16px 0 8px;
+      line-height: 1.35;
+      font-weight: 700;
+    }
+    .markdown-body h1 { font-size: 18px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .markdown-body h2 { font-size: 15px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+    .markdown-body h3 { font-size: 14px; }
+    .markdown-body h4 { font-size: 13px; }
+    .markdown-body p { margin: 8px 0; }
+    .markdown-body ul,
+    .markdown-body ol { margin: 8px 0; padding-left: 20px; }
+    .markdown-body li { margin: 3px 0; }
+    .markdown-body blockquote {
+      margin: 10px 0;
+      padding: 4px 12px;
+      border-left: 3px solid var(--border);
+      color: var(--text-muted);
+      background: var(--surface-subtle);
+      border-radius: 0 6px 6px 0;
+    }
+    .markdown-body hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 14px 0;
+    }
+    .markdown-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface-subtle);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+    .markdown-body pre {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      margin: 10px 0;
+    }
+    .markdown-body pre code {
+      background: transparent;
+      padding: 0;
+    }
+    .markdown-body a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .markdown-body img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 8px;
+      margin: 6px 0;
+    }
+    .md-table-wrap {
+      overflow-x: auto;
+      margin: 10px 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .markdown-body table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 12px;
+    }
+    .markdown-body th,
+    .markdown-body td {
+      border-bottom: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      padding: 6px 10px;
+      text-align: left;
+    }
+    .markdown-body th:last-child,
+    .markdown-body td:last-child { border-right: none; }
+    .markdown-body tr:last-child td { border-bottom: none; }
+    .markdown-body th {
+      background: var(--surface-subtle);
+      font-weight: 600;
+    }
+
+    .task-item {
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+      background: var(--surface);
+    }
+    .task-item:last-child { margin-bottom: 0; }
+    .task-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .progress-track {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    .progress-fill.done { background: var(--green); }
+    .progress-fill.err { background: var(--red); }
+    .task-meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: grid;
+      place-items: center;
+      padding: 16px;
+      z-index: 100;
+    }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: var(--shadow);
+      padding: 20px;
+      max-height: 90vh;
+      overflow-y: auto;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+    .modal-head h2 { margin: 0; font-size: 16px; }
+    .field { margin-bottom: 15px; }
+    .field-label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .field-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 5px;
+    }
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface-subtle);
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    }
+    .input-group {
+      display: flex;
+      gap: 8px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #18181b;
+      color: #fff;
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      z-index: 200;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-badge">HF</div>
+      <span>HF Model Downloader</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="routePill" class="pill" type="button" title="点击切换下载线路"></button>
+      <button id="tasksToggleBtn" class="pill hidden" type="button"></button>
+      <button id="openSettingsBtn" class="btn btn-sm" type="button">设置</button>
+    </div>
+  </header>
+
+  <main class="app-main">
+    <div class="wrap">
+
+    <!-- Layer 1: Clean Hero Search -->
+    <section class="card">
+      <form id="inspectForm" class="search-box">
+        <input
+          id="repoInput"
+          class="input"
+          type="text"
+          placeholder="输入 HuggingFace 模型链接或仓库 ID，例如 https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"
+          autocomplete="off"
+        />
+        <button id="inspectBtn" class="btn btn-primary" type="submit">解析模型</button>
+      </form>
+      <div class="search-meta">
+        <span>
+          默认目录：<code id="dirHint"></code>
+          <button id="quickChangeDir" class="link-btn" type="button">更改</button>
+        </span>
+        <span id="tokenHint"></span>
+      </div>
+      <div id="searchError" class="error-banner hidden"></div>
+    </section>
+
+    <!-- Layer 2: Model Overview & Version Picker -->
+    <section id="modelSection" class="card hidden">
+      <div class="model-head">
+        <div>
+          <h1 id="modelTitle" class="model-title"></h1>
+          <div id="modelStats" class="model-stats"></div>
+        </div>
+        <div id="gatedArea"></div>
+      </div>
+
+      <div id="mirrorBanner" class="mirror-banner info hidden"></div>
+
+      <div class="section-block">
+        <div class="section-label">
+          <span>分支 / 标签版本 (Revision)</span>
+          <span id="activeSourceText"></span>
+        </div>
+        <select id="revisionSelect" class="input-sm"></select>
+      </div>
+
+      <div id="cardVersionsBlock" class="section-block hidden">
+        <div class="section-label"><span>Model Card 中的关联版本</span></div>
+        <div id="cardVersionsList" class="chip-row"></div>
+      </div>
+
+      <div id="presetsBlock" class="section-block hidden">
+        <div class="section-label"><span>快捷版本 / 量化预设</span></div>
+        <div id="presetsList" class="chip-row"></div>
+      </div>
+
+      <div id="hardwareAdapterBlock" class="adapter-card hidden"></div>
+
+      <div class="download-bar">
+        <div class="download-summary">
+          <strong id="selectionSummary">已选 0 个文件</strong>
+          <span id="selectionTarget"></span>
+        </div>
+        <button id="startDownloadBtn" class="btn btn-primary" type="button">开始下载</button>
+      </div>
+
+      <!-- Layer 3: On-demand Disclosures -->
+      <details id="filesDisclosure" class="disclosure">
+        <summary>
+          <span id="filesDisclosureTitle">自定义文件列表</span>
+        </summary>
+        <div class="disclosure-body">
+          <div class="file-toolbar">
+            <input id="fileFilterInput" class="input" type="text" placeholder="按文件名过滤..." />
+            <button id="selectAllBtn" class="btn btn-sm" type="button">全选</button>
+            <button id="selectNoneBtn" class="btn btn-sm" type="button">清空</button>
+          </div>
+          <div id="fileList" class="file-list"></div>
+        </div>
+      </details>
+
+      <details id="readmeDisclosure" class="disclosure hidden">
+        <summary><span>Model Card 详情</span></summary>
+        <div class="disclosure-body">
+          <div id="readmeExcerpt" class="markdown-body"></div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Layer 4: Download Queue -->
+    <section id="tasksSection" class="card hidden">
+      <div class="section-label" style="margin-bottom: 12px;">
+        <span style="font-size: 14px; color: var(--text);">下载任务</span>
+        <button id="openDownloadRootBtn" class="btn btn-sm btn-ghost" type="button">打开下载目录</button>
+      </div>
+      <div id="tasksList"></div>
+    </section>
+    </div>
+  </main>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-head">
+        <h2 id="settingsTitle">下载设置</h2>
+        <button id="closeSettingsBtn" class="btn btn-sm btn-ghost" type="button">关闭</button>
+      </div>
+
+      <div class="field">
+        <span class="field-label">HuggingFace 下载线路</span>
+        <div class="segmented">
+          <button id="routeOfficialBtn" class="seg-btn" type="button">HuggingFace 官方</button>
+          <button id="routeMirrorBtn" class="seg-btn" type="button">hf-mirror 国内镜像</button>
+        </div>
+        <div style="margin-top: 10px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13px;">
+            <input id="checkModelscopeInput" type="checkbox" />
+            <span>解析模型时自动检测 ModelScope (modelscope.cn) 国内镜像</span>
+          </label>
+        </div>
+      </div>
+
+      <details class="disclosure" style="margin-bottom: 15px;">
+        <summary><span>高级线路与并发设置</span></summary>
+        <div class="disclosure-body">
+          <div style="margin-bottom: 12px;">
+            <label class="field-label" for="mirrorUrlInput">自定义 hf-mirror 地址</label>
+            <input id="mirrorUrlInput" class="input" type="url" placeholder="https://hf-mirror.com" />
+          </div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+            <div>
+              <label class="field-label" for="maxConcurrentFilesInput">并行下载文件数 (1–8)</label>
+              <input id="maxConcurrentFilesInput" class="input" type="number" min="1" max="8" step="1" />
+            </div>
+            <div>
+              <label class="field-label" for="threadsPerFileInput">单文件下载线程数 (1–16)</label>
+              <input id="threadsPerFileInput" class="input" type="number" min="1" max="16" step="1" />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="field">
+        <label class="field-label" for="tokenInput">HF Token（访问私有或 Gated 模型时必填）</label>
+        <div class="input-group">
+          <input id="tokenInput" class="input" type="password" placeholder="粘贴新的 hf_... Token（留空保持不变）" autocomplete="off" />
+          <button id="toggleTokenVisBtn" class="btn btn-sm" type="button">显示</button>
+          <button id="clearTokenBtn" class="btn btn-sm" type="button">清除</button>
+        </div>
+        <div id="tokenStatusHint" class="field-hint"></div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="downloadDirInput">默认下载目录</label>
+        <div class="input-group">
+          <input id="downloadDirInput" class="input" type="text" />
+          <button id="pickDirBtn" class="btn btn-sm" type="button">选择目录</button>
+        </div>
+      </div>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:18px;">
+        <button id="cancelSettingsBtn" class="btn" type="button">取消</button>
+        <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="../../node_modules/marked/marked.min.js"></script>
+  <script src="../../node_modules/dompurify/dist/purify.min.js"></script>
+  <script>
+    if (window.hfApi && window.hfApi.platform === 'darwin') {
+      document.body.classList.add('platform-darwin');
+    }
+
+    const state = {
+      config: null,
+      model: null,
+      activeSource: 'huggingface',
+      activeRepoId: '',
+      activeRevision: 'main',
+      files: [],
+      presets: [],
+      selectedFiles: new Set(),
+      selectedPresetId: null,
+      hardware: null,
+      adaptation: null,
+      adapterChoices: {},
+      adapterManualOverride: false,
+      msInfo: null,
+      tasks: [],
+      settingsDraftMirror: false,
+      clearTokenFlag: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(text) {
+      const div = document.createElement('div');
+      div.textContent = text == null ? '' : String(text);
+      return div.innerHTML;
+    }
+
+    function fmtBytes(bytes) {
+      const n = Number(bytes || 0);
+      if (!n) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let idx = 0;
+      let val = n;
+      while (val >= 1024 && idx < units.length - 1) {
+        val /= 1024;
+        idx++;
+      }
+      return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[idx]}`;
+    }
+
+    function fmtEta(sec) {
+      if (sec == null || !isFinite(sec) || sec <= 0) return '';
+      const s = Math.round(sec);
+      if (s < 60) return `剩余 ${s}s`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `剩余 ${m}m ${s % 60}s`;
+      return `剩余 ${Math.floor(m / 60)}h ${m % 60}m`;
+    }
+
+    function showToast(msg) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 2600);
+    }
+
+    function cleanErr(err) {
+      return String(err?.message || err || '未知错误').replace(/^Error invoking remote method '[^']+': Error: /, '');
+    }
+
+    function renderConfig() {
+      const cfg = state.config;
+      if (!cfg) return;
+      const pill = $('routePill');
+      if (cfg.use_hf_mirror) {
+        pill.textContent = '线路: hf-mirror 国内镜像';
+        pill.className = 'pill active-green';
+      } else {
+        pill.textContent = '线路: HuggingFace 官方';
+        pill.className = 'pill';
+      }
+      $('dirHint').textContent = cfg.download_dir;
+      $('tokenHint').innerHTML = cfg.has_token
+        ? `HF Token: <span style="color:var(--green)">已配置 (${esc(cfg.token_preview)})</span>`
+        : `HF Token: 未配置 <button id="inlineTokenBtn" class="link-btn" type="button">配置</button>`;
+      const inlineBtn = $('inlineTokenBtn');
+      if (inlineBtn) inlineBtn.onclick = openSettings;
+    }
+
+    async function loadConfig() {
+      state.config = await window.hfApi.getConfig();
+      renderConfig();
+    }
+
+    function sourceLabel(src) {
+      if (src === 'modelscope') return 'ModelScope 国内镜像';
+      if (src === 'hf-mirror') return 'hf-mirror 国内镜像';
+      return 'HuggingFace 官方';
+    }
+
+    function renderModel() {
+      const m = state.model;
+      if (!m) {
+        $('modelSection').classList.add('hidden');
+        return;
+      }
+      $('modelSection').classList.remove('hidden');
+      $('modelTitle').textContent = m.repo_id;
+
+      const stats = [];
+      if (m.pipeline_tag) stats.push(`<span class="pill active-blue">${esc(m.pipeline_tag)}</span>`);
+      stats.push(`<span>下载 ${Number(m.downloads || 0).toLocaleString()}</span>`);
+      stats.push(`<span>点赞 ${Number(m.likes || 0).toLocaleString()}</span>`);
+      stats.push(`<span>仓库总大小 ${fmtBytes(m.total_size)}</span>`);
+      $('modelStats').innerHTML = stats.join('');
+
+      const gatedArea = $('gatedArea');
+      if (m.gated && !(state.config && state.config.has_token)) {
+        gatedArea.innerHTML = `<button id="gatedConfigBtn" class="pill warn" type="button">Gated 模型 · 需配置 HF Token</button>`;
+        $('gatedConfigBtn').onclick = openSettings;
+      } else if (m.gated) {
+        gatedArea.innerHTML = `<span class="pill active-green">Gated 模型 · 已配置 Token</span>`;
+      } else {
+        gatedArea.innerHTML = '';
+      }
+
+      const revSelect = $('revisionSelect');
+      revSelect.innerHTML = m.revisions
+        .map((r) => `<option value="${esc(r.name)}">${esc(r.name)} (${esc(r.type)})</option>`)
+        .join('');
+      revSelect.value = state.activeRevision;
+
+      const cvBlock = $('cardVersionsBlock');
+      const cvList = $('cardVersionsList');
+      if (m.card_versions && m.card_versions.length > 0) {
+        cvBlock.classList.remove('hidden');
+        cvList.innerHTML = m.card_versions
+          .map(
+            (v) => `
+            <button type="button" class="chip" data-repo="${esc(v.repo_id)}" title="${esc(v.repo_id)}">
+              <span>${esc(v.label)}</span>
+              <small>${esc(v.repo_id)}</small>
+            </button>`
+          )
+          .join('');
+        cvList.querySelectorAll('.chip').forEach((btn) => {
+          btn.onclick = () => {
+            $('repoInput').value = btn.dataset.repo;
+            inspectModel(btn.dataset.repo);
+          };
+        });
+      } else {
+        cvBlock.classList.add('hidden');
+      }
+
+      if (m.card_excerpt) {
+        $('readmeDisclosure').classList.remove('hidden');
+        renderModelCard(m.card_excerpt, m);
+      } else {
+        $('readmeDisclosure').classList.add('hidden');
+      }
+
+      renderAdapter();
+      renderPresetsAndFiles();
+    }
+
+    function setsEqual(a, b) {
+      if (a.size !== b.size) return false;
+      for (const x of a) if (!b.has(x)) return false;
+      return true;
+    }
+
+    function initAdaptationState(adaptation) {
+      if (!adaptation) {
+        state.adaptation = null;
+        state.adapterChoices = {};
+        state.adapterManualOverride = false;
+        state.selectedPresetId = '__all__';
+        state.selectedFiles = new Set(state.files.map((f) => f.path));
+        return;
+      }
+      state.adaptation = adaptation;
+      state.adapterChoices = {};
+      state.adapterManualOverride = false;
+      state.selectedPresetId = null;
+      for (const g of adaptation.groups || []) {
+        if (g.mode === 'single') {
+          state.adapterChoices[g.id] = g.recommendedId;
+        } else {
+          state.adapterChoices[g.id] = new Set(g.recommendedIds || []);
+        }
+      }
+      state.selectedFiles = new Set(adaptation.recommended_files || []);
+    }
+
+    function applyAdapterChoices() {
+      const ad = state.adaptation;
+      if (!ad) return;
+      const next = new Set(ad.required_files || []);
+      for (const g of ad.groups || []) {
+        if (g.mode === 'single') {
+          const opt = g.options.find((o) => o.id === state.adapterChoices[g.id]);
+          if (opt) opt.files.forEach((f) => next.add(f));
+        } else {
+          const picked = state.adapterChoices[g.id] || new Set();
+          for (const opt of g.options) {
+            if (picked.has(opt.id)) opt.files.forEach((f) => next.add(f));
+          }
+        }
+      }
+      state.selectedFiles = next;
+      state.adapterManualOverride = !setsEqual(
+        next,
+        new Set(ad.recommended_files || [])
+      );
+      renderAdapter();
+      renderFileList();
+      updateSelectionSummary();
+    }
+
+    function syncAdapterFromSelectedFiles() {
+      const ad = state.adaptation;
+      if (!ad) return;
+      for (const g of ad.groups || []) {
+        if (g.mode === 'single') {
+          const matching = g.options.filter((o) =>
+            o.files.every((f) => state.selectedFiles.has(f))
+          );
+          state.adapterChoices[g.id] =
+            matching.length === 1 ? matching[0].id : null;
+        } else {
+          const picked = new Set();
+          for (const opt of g.options) {
+            if (opt.files.every((f) => state.selectedFiles.has(f))) {
+              picked.add(opt.id);
+            }
+          }
+          state.adapterChoices[g.id] = picked;
+        }
+      }
+      state.adapterManualOverride = !setsEqual(
+        state.selectedFiles,
+        new Set(ad.recommended_files || [])
+      );
+      renderAdapter();
+    }
+
+    function renderAdapter() {
+      const block = $('hardwareAdapterBlock');
+      const ad = state.adaptation;
+      if (!ad) {
+        block.classList.add('hidden');
+        block.innerHTML = '';
+        return;
+      }
+      block.classList.remove('hidden');
+
+      const familyTitle = ad.family === 'basalt' ? 'Basalt 硬件适配' : 'Strata 硬件适配';
+      const badgeCls = ad.compatible ? 'pill active-blue' : 'pill warn';
+      const hwSummary = state.hardware?.summary ? `当前设备：${state.hardware.summary}` : '';
+
+      let html = `
+        <div class="adapter-head">
+          <div class="adapter-title-row">
+            <span class="${badgeCls}">${esc(familyTitle)}</span>
+            <span class="adapter-device">${esc(hwSummary)}</span>
+          </div>
+          ${
+            state.adapterManualOverride
+              ? '<button id="resetAdapterBtn" class="btn btn-sm" type="button">恢复设备推荐</button>'
+              : ''
+          }
+        </div>`;
+
+      if (ad.warning) {
+        html += `<div class="adapter-warning">${esc(ad.warning)}</div>`;
+      }
+      if (ad.reason) {
+        html += `<div class="adapter-reason">${esc(ad.reason)}</div>`;
+      }
+
+      for (const g of ad.groups || []) {
+        html += `<div class="adapter-group"><div class="section-label"><span>${esc(g.title)}</span></div>`;
+        if (g.mode === 'single') {
+          const activeId = state.adapterChoices[g.id];
+          html += `<div class="chip-row">`;
+          for (const opt of g.options) {
+            const selectedCls = activeId === opt.id ? 'selected' : '';
+            const recBadge = opt.id === g.recommendedId ? '<span class="rec-tag">推荐</span>' : '';
+            html += `
+              <button type="button" class="chip ${selectedCls}" data-ad-group="${esc(g.id)}" data-ad-opt="${esc(opt.id)}" title="${esc(opt.files.join(', '))}">
+                <span>${esc(opt.label)}${recBadge}</span>
+                <small>${esc(opt.desc)} · ${fmtBytes(opt.size)}</small>
+              </button>`;
+          }
+          html += `</div>`;
+        } else {
+          const picked = state.adapterChoices[g.id] || new Set();
+          html += `<div class="multi-row">`;
+          for (const opt of g.options) {
+            const checked = picked.has(opt.id) ? 'checked' : '';
+            html += `
+              <label class="extra-toggle" title="${esc(opt.files.join(', '))}">
+                <input type="checkbox" data-ad-multi="${esc(g.id)}" data-ad-opt="${esc(opt.id)}" ${checked} />
+                <span><strong>${esc(opt.label)}</strong> <span style="color:var(--text-muted)">(${esc(opt.desc)} · ${fmtBytes(opt.size)})</span></span>
+              </label>`;
+          }
+          html += `</div>`;
+        }
+        html += `</div>`;
+      }
+
+      const reqCount = (ad.required_files || []).length;
+      if (reqCount > 0) {
+        const reqBytes = state.files
+          .filter((f) => ad.required_files.includes(f.path))
+          .reduce((acc, f) => acc + Number(f.size || 0), 0);
+        html += `<div class="adapter-foot">已自动包含 ${reqCount} 个必需支持文件（${fmtBytes(reqBytes)}），可在下方“自定义文件列表”中手动调整。</div>`;
+      }
+
+      block.innerHTML = html;
+
+      const resetBtn = $('resetAdapterBtn');
+      if (resetBtn) {
+        resetBtn.onclick = () => {
+          initAdaptationState(state.adaptation);
+          renderAdapter();
+          renderFileList();
+          updateSelectionSummary();
+        };
+      }
+
+      block.querySelectorAll('button[data-ad-group]').forEach((btn) => {
+        btn.onclick = () => {
+          state.adapterChoices[btn.dataset.adGroup] = btn.dataset.adOpt;
+          applyAdapterChoices();
+        };
+      });
+
+      block.querySelectorAll('input[data-ad-multi]').forEach((cb) => {
+        cb.onchange = () => {
+          const gid = cb.dataset.adMulti;
+          if (!state.adapterChoices[gid]) state.adapterChoices[gid] = new Set();
+          if (cb.checked) state.adapterChoices[gid].add(cb.dataset.adOpt);
+          else state.adapterChoices[gid].delete(cb.dataset.adOpt);
+          applyAdapterChoices();
+        };
+      });
+    }
+
+    function renderModelCard(markdown, model) {
+      const container = $('readmeExcerpt');
+      if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') {
+        container.textContent = markdown;
+        return;
+      }
+      const rawHtml = marked.parse(markdown, { gfm: true, breaks: false });
+      container.innerHTML = DOMPurify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
+
+      const base = String(model.endpoint || 'https://huggingface.co').replace(/\/+$/, '');
+      const encRev = encodeURIComponent(model.revision || 'main');
+
+      container.querySelectorAll('img').forEach((img) => {
+        const src = img.getAttribute('src') || '';
+        if (src && !/^(?:https?:|data:|blob:)/i.test(src)) {
+          const rel = src.replace(/^\.?\//, '');
+          img.setAttribute('src', `${base}/${model.repo_id}/resolve/${encRev}/${rel}`);
+        }
+        img.setAttribute('loading', 'lazy');
+      });
+
+      container.querySelectorAll('a').forEach((a) => {
+        const href = a.getAttribute('href') || '';
+        if (href && !href.startsWith('#') && !/^(?:https?:|mailto:)/i.test(href)) {
+          const rel = href.replace(/^\.?\//, '');
+          a.setAttribute('href', `${base}/${model.repo_id}/blob/${encRev}/${rel}`);
+        }
+        if (href && !href.startsWith('#')) {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+        }
+      });
+
+      container.querySelectorAll('table').forEach((table) => {
+        if (table.parentElement && table.parentElement.classList.contains('md-table-wrap')) return;
+        const wrap = document.createElement('div');
+        wrap.className = 'md-table-wrap';
+        table.parentNode.insertBefore(wrap, table);
+        wrap.appendChild(table);
+      });
+    }
+
+    function renderPresetsAndFiles() {
+      $('activeSourceText').textContent = `当前源: ${sourceLabel(state.activeSource)}`;
+
+      const pBlock = $('presetsBlock');
+      const pList = $('presetsList');
+      if (state.presets && state.presets.length > 0) {
+        pBlock.classList.remove('hidden');
+        const allChip = `
+          <button type="button" class="chip ${state.selectedPresetId === '__all__' ? 'selected' : ''}" data-preset="__all__">
+            <span>全部文件</span>
+            <small>${state.files.length} 个文件 · ${fmtBytes(state.files.reduce((a, f) => a + (f.size || 0), 0))}</small>
+          </button>`;
+        const presetChips = state.presets
+          .map(
+            (p) => `
+            <button type="button" class="chip ${state.selectedPresetId === p.id ? 'selected' : ''}" data-preset="${esc(p.id)}">
+              <span>${esc(p.name)}</span>
+              <small>${esc(p.description)} · ${fmtBytes(p.size)}</small>
+            </button>`
+          )
+          .join('');
+        pList.innerHTML = allChip + presetChips;
+        pList.querySelectorAll('.chip').forEach((btn) => {
+          btn.onclick = () => applyPreset(btn.dataset.preset);
+        });
+      } else {
+        pBlock.classList.add('hidden');
+      }
+
+      renderFileList();
+      updateSelectionSummary();
+    }
+
+    function applyPreset(presetId) {
+      state.selectedPresetId = presetId;
+      if (presetId === '__all__') {
+        state.selectedFiles = new Set(state.files.map((f) => f.path));
+      } else {
+        const found = state.presets.find((p) => p.id === presetId);
+        if (found) state.selectedFiles = new Set(found.files);
+      }
+      renderPresetsAndFiles();
+    }
+
+    function renderFileList() {
+      const filter = ($('fileFilterInput').value || '').trim().toLowerCase();
+      const filtered = state.files.filter((f) => f.path.toLowerCase().includes(filter));
+      $('filesDisclosureTitle').textContent = `自定义文件列表（共 ${state.files.length} 个，已选 ${state.selectedFiles.size} 个）`;
+
+      const listEl = $('fileList');
+      if (!filtered.length) {
+        listEl.innerHTML = `<div style="padding:14px; color:var(--text-muted); text-align:center;">没有匹配的文件</div>`;
+        return;
+      }
+      listEl.innerHTML = filtered
+        .map((f) => {
+          const checked = state.selectedFiles.has(f.path) ? 'checked' : '';
+          return `
+            <div class="file-row">
+              <label>
+                <input type="checkbox" data-path="${esc(f.path)}" ${checked} />
+                <span class="file-path" title="${esc(f.path)}">${esc(f.path)}</span>
+              </label>
+              <span class="file-size">${f.size ? fmtBytes(f.size) : '未知大小'}</span>
+            </div>`;
+        })
+        .join('');
+
+      listEl.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.onchange = () => {
+          if (cb.checked) state.selectedFiles.add(cb.dataset.path);
+          else state.selectedFiles.delete(cb.dataset.path);
+          state.selectedPresetId = null;
+          syncAdapterFromSelectedFiles();
+          updateSelectionSummary();
+          $('filesDisclosureTitle').textContent = `自定义文件列表（共 ${state.files.length} 个，已选 ${state.selectedFiles.size} 个）`;
+        };
+      });
+    }
+
+    function updateSelectionSummary() {
+      let total = 0;
+      for (const f of state.files) {
+        if (state.selectedFiles.has(f.path)) total += Number(f.size || 0);
+      }
+      $('selectionSummary').textContent = `已选 ${state.selectedFiles.size} 个文件（${fmtBytes(total)}）`;
+      $('selectionTarget').textContent = `源：${sourceLabel(state.activeSource)} · 仓库：${state.activeRepoId} · 分支：${state.activeRevision}`;
+      $('startDownloadBtn').disabled = state.selectedFiles.size === 0;
+    }
+
+    async function inspectModel(rawInput, revision = null) {
+      const errBox = $('searchError');
+      errBox.classList.add('hidden');
+      $('inspectBtn').disabled = true;
+      $('inspectBtn').textContent = '解析中...';
+
+      try {
+        const data = await window.hfApi.inspectModel({ input: rawInput, revision });
+        state.model = data;
+        state.activeSource = data.source || 'huggingface';
+        state.activeRepoId = data.repo_id;
+        state.activeRevision = data.revision;
+        state.files = data.files || [];
+        state.presets = data.presets || [];
+        state.hardware = data.hardware || null;
+        state.msInfo = null;
+        initAdaptationState(data.adaptation || null);
+
+        renderModel();
+
+        if (state.config && state.config.check_modelscope) {
+          checkModelScope(data.repo_id);
+        } else {
+          $('mirrorBanner').classList.add('hidden');
+        }
+      } catch (err) {
+        errBox.textContent = cleanErr(err);
+        errBox.classList.remove('hidden');
+      } finally {
+        $('inspectBtn').disabled = false;
+        $('inspectBtn').textContent = '解析模型';
+      }
+    }
+
+    async function checkModelScope(repoId) {
+      const banner = $('mirrorBanner');
+      banner.className = 'mirror-banner info';
+      banner.classList.remove('hidden');
+      banner.innerHTML = `<span>正在查找 ModelScope (modelscope.cn) 国内镜像...</span>`;
+
+      try {
+        const res = await window.hfApi.checkModelscope({ repoId });
+        if (state.model?.repo_id !== repoId) return;
+        state.msInfo = res;
+
+        if (res.found) {
+          const matchText = res.match_type === 'exact' ? '精确匹配' : '同名候选';
+          banner.className = 'mirror-banner found';
+          banner.innerHTML = `
+            <div>
+              <strong>发现 ModelScope 国内镜像</strong>（${matchText}）：
+              <code>${esc(res.repo_id)}</code>，是否切换为国内线路下载？
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="useMsBtn" class="btn btn-sm btn-green" type="button">使用 ModelScope 国内下载</button>
+              <button id="keepHfBtn" class="btn btn-sm" type="button">继续使用当前源</button>
+            </div>`;
+          $('useMsBtn').onclick = () => switchToModelScope(res);
+          $('keepHfBtn').onclick = () => banner.classList.add('hidden');
+        } else if (state.config && !state.config.use_hf_mirror) {
+          banner.className = 'mirror-banner info';
+          banner.innerHTML = `
+            <span>未在 ModelScope 找到同名镜像，可启用 hf-mirror 加速下载</span>
+            <button id="enableMirrorQuickBtn" class="btn btn-sm" type="button">切换为 hf-mirror</button>`;
+          $('enableMirrorQuickBtn').onclick = async () => {
+            state.config = await window.hfApi.updateConfig({ use_hf_mirror: true });
+            renderConfig();
+            showToast('已切换至 hf-mirror 国内镜像');
+            inspectModel(state.model.repo_id, state.activeRevision);
+          };
+        } else {
+          banner.className = 'mirror-banner info';
+          banner.innerHTML = `<span>未在 ModelScope 找到同名镜像，当前已使用 hf-mirror 线路。</span>`;
+        }
+      } catch {
+        banner.classList.add('hidden');
+      }
+    }
+
+    async function switchToModelScope(msInfo) {
+      const btn = $('useMsBtn');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '加载中...';
+      }
+      try {
+        const res = await window.hfApi.fetchModelscopeFiles({
+          repoId: msInfo.repo_id,
+          revision: msInfo.default_revision,
+        });
+        state.activeSource = 'modelscope';
+        state.activeRepoId = res.repo_id;
+        state.activeRevision = res.revision;
+        state.files = res.files || [];
+        state.presets = res.presets || [];
+        if (res.hardware) state.hardware = res.hardware;
+        initAdaptationState(res.adaptation || null);
+
+        $('revisionSelect').innerHTML = `<option value="${esc(res.revision)}">${esc(res.revision)} (ModelScope)</option>`;
+        renderAdapter();
+        renderPresetsAndFiles();
+
+        const banner = $('mirrorBanner');
+        banner.className = 'mirror-banner found';
+        banner.innerHTML = `
+          <div>已切换至 <strong>ModelScope 国内线路</strong>：<code>${esc(res.repo_id)}</code></div>
+          <button id="revertHfBtn" class="btn btn-sm" type="button">切回 HuggingFace</button>`;
+        $('revertHfBtn').onclick = () => inspectModel(state.model.repo_id);
+        showToast('已切换至 ModelScope 国内下载源');
+      } catch (err) {
+        showToast('加载 ModelScope 文件失败: ' + cleanErr(err));
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '使用 ModelScope 国内下载';
+        }
+      }
+    }
+
+    async function startDownload() {
+      const filesToDownload = state.files.filter((f) => state.selectedFiles.has(f.path));
+      if (!filesToDownload.length) return;
+      $('startDownloadBtn').disabled = true;
+      try {
+        await window.hfApi.startDownload({
+          repoId: state.activeRepoId,
+          source: state.activeSource,
+          revision: state.activeRevision,
+          files: filesToDownload,
+        });
+        showToast('已添加到下载队列');
+        state.tasks = await window.hfApi.listTasks();
+        renderTasks();
+      } catch (err) {
+        showToast('启动下载失败: ' + cleanErr(err));
+      } finally {
+        $('startDownloadBtn').disabled = state.selectedFiles.size === 0;
+      }
+    }
+
+    function statusBadge(status) {
+      const map = {
+        queued: ['排队中', 'pill'],
+        downloading: ['下载中', 'pill active-blue'],
+        paused: ['已暂停', 'pill warn'],
+        completed: ['已完成', 'pill active-green'],
+        cancelled: ['已取消', 'pill'],
+        error: ['出错', 'pill warn'],
+      };
+      const [label, cls] = map[status] || [status, 'pill'];
+      return `<span class="${cls}">${label}</span>`;
+    }
+
+    function renderTasks() {
+      const tasks = state.tasks;
+      const toggleBtn = $('tasksToggleBtn');
+      if (!tasks.length) {
+        toggleBtn.classList.add('hidden');
+        $('tasksSection').classList.add('hidden');
+        return;
+      }
+      const activeCount = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued').length;
+      toggleBtn.classList.remove('hidden');
+      toggleBtn.textContent = activeCount ? `下载中 (${activeCount})` : `下载记录 (${tasks.length})`;
+      $('tasksSection').classList.remove('hidden');
+
+      $('tasksList').innerHTML = tasks
+        .map((t) => {
+          const pct = t.total_bytes > 0
+            ? Math.min(100, (t.downloaded_bytes / t.total_bytes) * 100)
+            : (t.status === 'completed' ? 100 : 0);
+          const fillClass = t.status === 'completed' ? 'done' : t.status === 'error' ? 'err' : '';
+          const speedText = t.status === 'downloading' && t.speed_bps > 0 ? `${fmtBytes(t.speed_bps)}/s` : '';
+          const etaText = t.status === 'downloading' ? fmtEta(t.eta_seconds) : '';
+
+          let actions = '';
+          if (t.status === 'downloading' || t.status === 'queued') {
+            actions += `<button class="btn btn-sm" data-act="pause" data-id="${esc(t.id)}">暂停</button>`;
+            actions += `<button class="btn btn-sm" data-act="cancel" data-id="${esc(t.id)}">取消</button>`;
+          } else if (t.status === 'paused' || t.status === 'error') {
+            actions += `<button class="btn btn-sm btn-primary" data-act="resume" data-id="${esc(t.id)}">继续</button>`;
+            actions += `<button class="btn btn-sm" data-act="cancel" data-id="${esc(t.id)}">取消</button>`;
+          } else if (t.status === 'completed') {
+            actions += `<button class="btn btn-sm" data-open="${esc(t.target_dir)}">打开文件夹</button>`;
+            actions += `<button class="btn btn-sm btn-ghost" data-act="remove" data-id="${esc(t.id)}">移除</button>`;
+          } else if (t.status === 'cancelled') {
+            actions += `<button class="btn btn-sm btn-ghost" data-act="remove" data-id="${esc(t.id)}">移除</button>`;
+          }
+
+          const activeList = Array.isArray(t.active_files) && t.active_files.length
+            ? t.active_files
+            : (t.current_file ? [{ path: t.current_file, threads: 1 }] : []);
+          const activePreview = activeList.slice(0, 3).map((af) => {
+            const name = af.path.split('/').pop();
+            return `<code>${esc(name)}</code>${af.threads > 1 ? `(${af.threads}线程)` : ''}`;
+          }).join(' ');
+          const extraActive = activeList.length > 3 ? ` +${activeList.length - 3}` : '';
+
+          return `
+            <div class="task-item">
+              <div class="task-top">
+                <div>
+                  <strong>${esc(t.repo_id)}</strong>
+                  <span style="font-size:12px; color:var(--text-muted); margin-left:6px;">
+                    ${esc(sourceLabel(t.source))} · ${t.max_concurrent_files || 1} 文件并行 · ${t.threads_per_file || 1} 线程
+                  </span>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                  ${statusBadge(t.status)}
+                  ${actions}
+                </div>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill ${fillClass}" style="width:${pct.toFixed(1)}%"></div>
+              </div>
+              <div class="task-meta">
+                <span>
+                  ${pct.toFixed(1)}% · ${fmtBytes(t.downloaded_bytes)} / ${fmtBytes(t.total_bytes)}
+                  (${t.completed_files}/${t.total_files} 文件)
+                  ${activePreview ? `· ${activePreview}${extraActive}` : ''}
+                </span>
+                <span>${[speedText, etaText].filter(Boolean).join(' · ')}</span>
+              </div>
+              ${t.error ? `<div style="color:var(--red); font-size:12px; margin-top:6px;">${esc(t.error)}</div>` : ''}
+            </div>`;
+        })
+        .join('');
+
+      $('tasksList').querySelectorAll('button[data-act]').forEach((btn) => {
+        btn.onclick = async () => {
+          const act = btn.dataset.act;
+          if (act === 'pause') await window.hfApi.pauseTask(btn.dataset.id);
+          else if (act === 'resume') await window.hfApi.resumeTask(btn.dataset.id);
+          else if (act === 'cancel') await window.hfApi.cancelTask(btn.dataset.id);
+          else if (act === 'remove') await window.hfApi.removeTask(btn.dataset.id);
+          state.tasks = await window.hfApi.listTasks();
+          renderTasks();
+        };
+      });
+      $('tasksList').querySelectorAll('button[data-open]').forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            await window.hfApi.openDir(btn.dataset.open);
+          } catch (err) {
+            showToast(cleanErr(err));
+          }
+        };
+      });
+    }
+
+    function openSettings() {
+      const cfg = state.config || {};
+      state.settingsDraftMirror = !!cfg.use_hf_mirror;
+      state.clearTokenFlag = false;
+      syncRouteButtons();
+      $('checkModelscopeInput').checked = cfg.check_modelscope !== false;
+      $('mirrorUrlInput').value = cfg.hf_mirror_url || 'https://hf-mirror.com';
+      $('maxConcurrentFilesInput').value = cfg.max_concurrent_files || 3;
+      $('threadsPerFileInput').value = cfg.threads_per_file || 4;
+      $('downloadDirInput').value = cfg.download_dir || '';
+      $('tokenInput').value = '';
+      $('tokenInput').type = 'password';
+      $('toggleTokenVisBtn').textContent = '显示';
+      $('tokenStatusHint').textContent = cfg.has_token
+        ? `当前已保存 Token (${cfg.token_preview})，留空则保留原 Token。`
+        : '当前未保存 Token。';
+      $('settingsModal').classList.remove('hidden');
+    }
+
+    function syncRouteButtons() {
+      $('routeOfficialBtn').classList.toggle('active', !state.settingsDraftMirror);
+      $('routeMirrorBtn').classList.toggle('active', state.settingsDraftMirror);
+    }
+
+    function closeSettings() {
+      $('settingsModal').classList.add('hidden');
+    }
+
+    async function saveSettings() {
+      const patch = {
+        use_hf_mirror: state.settingsDraftMirror,
+        check_modelscope: $('checkModelscopeInput').checked,
+        hf_mirror_url: $('mirrorUrlInput').value.trim(),
+        max_concurrent_files: Number($('maxConcurrentFilesInput').value || 3),
+        threads_per_file: Number($('threadsPerFileInput').value || 4),
+        download_dir: $('downloadDirInput').value.trim(),
+      };
+      const newToken = $('tokenInput').value.trim();
+      if (state.clearTokenFlag) {
+        patch.clear_token = true;
+      } else if (newToken) {
+        patch.hf_token = newToken;
+      }
+
+      try {
+        state.config = await window.hfApi.updateConfig(patch);
+        renderConfig();
+        closeSettings();
+        showToast('设置已保存');
+      } catch (err) {
+        showToast('保存失败: ' + cleanErr(err));
+      }
+    }
+
+    async function pickDir(saveImmediately = false) {
+      try {
+        const res = await window.hfApi.pickDir();
+        if (res.ok && res.path) {
+          if (saveImmediately) {
+            state.config = await window.hfApi.updateConfig({ download_dir: res.path });
+            renderConfig();
+            showToast('默认下载目录已更新');
+          } else {
+            $('downloadDirInput').value = res.path;
+          }
+        }
+      } catch (err) {
+        showToast(cleanErr(err));
+      }
+    }
+
+    $('inspectForm').onsubmit = (e) => {
+      e.preventDefault();
+      inspectModel($('repoInput').value);
+    };
+    $('revisionSelect').onchange = () => {
+      if (state.model && state.activeSource !== 'modelscope') {
+        inspectModel(state.model.repo_id, $('revisionSelect').value);
+      }
+    };
+    $('fileFilterInput').oninput = renderFileList;
+    $('selectAllBtn').onclick = () => {
+      state.selectedFiles = new Set(state.files.map((f) => f.path));
+      state.selectedPresetId = '__all__';
+      syncAdapterFromSelectedFiles();
+      renderPresetsAndFiles();
+    };
+    $('selectNoneBtn').onclick = () => {
+      state.selectedFiles.clear();
+      state.selectedPresetId = null;
+      syncAdapterFromSelectedFiles();
+      renderPresetsAndFiles();
+    };
+    $('startDownloadBtn').onclick = startDownload;
+
+    $('openSettingsBtn').onclick = openSettings;
+    $('closeSettingsBtn').onclick = closeSettings;
+    $('cancelSettingsBtn').onclick = closeSettings;
+    $('saveSettingsBtn').onclick = saveSettings;
+    $('routeOfficialBtn').onclick = () => { state.settingsDraftMirror = false; syncRouteButtons(); };
+    $('routeMirrorBtn').onclick = () => { state.settingsDraftMirror = true; syncRouteButtons(); };
+    $('toggleTokenVisBtn').onclick = () => {
+      const inp = $('tokenInput');
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      $('toggleTokenVisBtn').textContent = show ? '隐藏' : '显示';
+    };
+    $('clearTokenBtn').onclick = () => {
+      state.clearTokenFlag = true;
+      $('tokenInput').value = '';
+      $('tokenStatusHint').textContent = '将在保存后清除已保存的 HF Token。';
+    };
+    $('pickDirBtn').onclick = () => pickDir(false);
+    $('quickChangeDir').onclick = () => pickDir(true);
+
+    $('routePill').onclick = async () => {
+      if (!state.config) return;
+      state.config = await window.hfApi.updateConfig({
+        use_hf_mirror: !state.config.use_hf_mirror,
+      });
+      renderConfig();
+      showToast(state.config.use_hf_mirror ? '已切换至 hf-mirror 国内镜像' : '已切换至 HuggingFace 官方线路');
+    };
+
+    $('tasksToggleBtn').onclick = () => {
+      $('tasksSection').scrollIntoView({ behavior: 'smooth' });
+    };
+    $('openDownloadRootBtn').onclick = async () => {
+      try {
+        await window.hfApi.openDir('');
+      } catch (err) {
+        showToast(cleanErr(err));
+      }
+    };
+
+    window.hfApi.onTasksUpdate((tasks) => {
+      state.tasks = tasks || [];
+      renderTasks();
+    });
+
+    (async () => {
+      await loadConfig();
+      state.tasks = await window.hfApi.listTasks();
+      renderTasks();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,94 @@
+{
+  "name": "hf-model-downloader",
+  "version": "1.0.0",
+  "description": "Cross-platform HuggingFace & ModelScope model downloader desktop app",
+  "author": "heventure",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/heventure/hf-model-downloader.git"
+  },
+  "homepage": "https://github.com/heventure/hf-model-downloader#readme",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/core.test.js",
+    "icons": "node scripts/gen-icons.js",
+    "build:mac": "node scripts/gen-icons.js && electron-builder --mac dmg --publish=never",
+    "build:mac:arm64": "node scripts/gen-icons.js && electron-builder --mac dmg --arm64 --publish=never",
+    "build:mac:x64": "node scripts/gen-icons.js && electron-builder --mac dmg --x64 --publish=never",
+    "build:win": "node scripts/gen-icons.js && electron-builder --win nsis --x64 --publish=never",
+    "build:win:x64": "node scripts/gen-icons.js && electron-builder --win nsis --x64 --publish=never",
+    "build:win:arm64": "node scripts/gen-icons.js && electron-builder --win nsis --arm64 --publish=never"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.4",
+    "marked": "^15.0.7"
+  },
+  "build": {
+    "appId": "com.hfdownloader.app",
+    "productName": "HF Model Downloader",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.icns",
+      "artifactName": "HF-Model-Downloader-${version}-mac-${arch}.${ext}",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "identity": null
+    },
+    "dmg": {
+      "title": "HF Model Downloader",
+      "contents": [
+        {
+          "x": 140,
+          "y": 210
+        },
+        {
+          "x": 400,
+          "y": 210,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "artifactName": "HF-Model-Downloader-${version}-win-${arch}-Setup.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "HF Model Downloader"
+    }
+  }
+}

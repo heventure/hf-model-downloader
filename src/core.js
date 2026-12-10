@@ -1,0 +1,2297 @@
+'use strict';
+
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
+
+const USER_AGENT = 'hf-downloader/1.0';
+const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
+const DEFAULT_HF_MIRROR = 'https://hf-mirror.com';
+const DEFAULT_MODELSCOPE_BASE = 'https://modelscope.cn';
+const MAX_REDIRECTS = 10;
+const MAX_TREE_DIRS = 40;
+const MAX_README_BYTES = 64 * 1024;
+
+const NON_MODEL_PREFIXES = new Set([
+  'datasets',
+  'spaces',
+  'docs',
+  'blog',
+  'papers',
+  'organizations',
+  'settings',
+  'login',
+  'join',
+  'models',
+  'tasks',
+  'pricing',
+  'enterprise',
+]);
+
+const META_FILENAMES = new Set([
+  'readme.md',
+  'config.json',
+  'generation_config.json',
+  'tokenizer.json',
+  'tokenizer_config.json',
+  'special_tokens_map.json',
+  'vocab.json',
+  'merges.txt',
+  'tokenizer.model',
+  'license',
+  'license.txt',
+  'notice',
+  '.gitattributes',
+]);
+
+const VARIANT_DIR_NAMES = new Set([
+  'onnx',
+  'openvino',
+  'fp16',
+  'bf16',
+  'int4',
+  'int8',
+  'mlx',
+  'awq',
+  'gptq',
+  'gguf',
+]);
+
+const GGUF_SHARD_RE = /-\d{5}-of-\d{5}$/i;
+const GGUF_QUANT_RE = /(?:^|[._-])((?:IQ|Q)\d(?:_[A-Z0-9_]+)?|(?:BF|F)16|F32)(?:$|[._-])/i;
+
+class HttpRequestError extends Error {
+  constructor(status, message, url = '') {
+    super(message);
+    this.name = 'HttpRequestError';
+    this.status = status;
+    this.url = url;
+  }
+}
+
+function expandHome(p) {
+  if (!p || typeof p !== 'string') return p;
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
+
+function maskToken(token) {
+  if (!token) return '';
+  if (token.length <= 8) return '****';
+  const prefix = token.startsWith('hf_') ? token.slice(0, 3) : token.slice(0, 2);
+  return `${prefix}****${token.slice(-4)}`;
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Number.parseInt(val, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+class ConfigStore {
+  constructor(filePath, defaultDownloadDir) {
+    this.filePath = path.resolve(filePath);
+    this.defaultDownloadDir =
+      defaultDownloadDir || path.join(os.homedir(), 'Downloads', 'hf_models');
+    this.data = this._defaults();
+    this._load();
+  }
+
+  _defaults() {
+    return {
+      use_hf_mirror: false,
+      hf_mirror_url: DEFAULT_HF_MIRROR,
+      check_modelscope: true,
+      hf_token: '',
+      download_dir: this.defaultDownloadDir,
+      max_concurrent_files: 3,
+      threads_per_file: 4,
+    };
+  }
+
+  _load() {
+    if (!fs.existsSync(this.filePath)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        this._applyPatch(raw);
+      }
+    } catch {
+      // Ignore corrupt config on startup
+    }
+  }
+
+  _applyPatch(patch) {
+    if (Object.hasOwn(patch, 'use_hf_mirror')) {
+      this.data.use_hf_mirror = Boolean(patch.use_hf_mirror);
+    }
+    if (Object.hasOwn(patch, 'check_modelscope')) {
+      this.data.check_modelscope = Boolean(patch.check_modelscope);
+    }
+    if (typeof patch.hf_mirror_url === 'string') {
+      let mirror = patch.hf_mirror_url.trim().replace(/\/+$/, '');
+      if (mirror) {
+        if (!/^https?:\/\//i.test(mirror)) mirror = `https://${mirror}`;
+        this.data.hf_mirror_url = mirror;
+      }
+    }
+    if (patch.clear_token) {
+      this.data.hf_token = '';
+    } else if (Object.hasOwn(patch, 'hf_token') && patch.hf_token != null) {
+      this.data.hf_token = String(patch.hf_token).trim();
+    }
+    if (typeof patch.download_dir === 'string' && patch.download_dir.trim()) {
+      this.data.download_dir = path.resolve(expandHome(patch.download_dir.trim()));
+    }
+    if (Object.hasOwn(patch, 'max_concurrent_files')) {
+      this.data.max_concurrent_files = clampInt(
+        patch.max_concurrent_files,
+        1,
+        8,
+        this.data.max_concurrent_files
+      );
+    }
+    if (Object.hasOwn(patch, 'threads_per_file')) {
+      this.data.threads_per_file = clampInt(
+        patch.threads_per_file,
+        1,
+        16,
+        this.data.threads_per_file
+      );
+    }
+  }
+
+  _save() {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf8');
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(this.filePath, 0o600);
+      } catch {
+        // Best-effort permission hardening
+      }
+    }
+  }
+
+  getInternal() {
+    return { ...this.data };
+  }
+
+  activeHfEndpoint() {
+    return this.data.use_hf_mirror
+      ? this.data.hf_mirror_url || DEFAULT_HF_MIRROR
+      : DEFAULT_HF_ENDPOINT;
+  }
+
+  publicDict() {
+    return {
+      use_hf_mirror: this.data.use_hf_mirror,
+      hf_mirror_url: this.data.hf_mirror_url,
+      check_modelscope: this.data.check_modelscope,
+      download_dir: this.data.download_dir,
+      has_token: Boolean(this.data.hf_token),
+      token_preview: maskToken(this.data.hf_token),
+      max_concurrent_files: this.data.max_concurrent_files,
+      threads_per_file: this.data.threads_per_file,
+    };
+  }
+
+  update(patch) {
+    this._applyPatch(patch || {});
+    this._save();
+    return this.publicDict();
+  }
+}
+
+function stripHeaderCI(headers, name) {
+  const lower = name.toLowerCase();
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (k.toLowerCase() !== lower) out[k] = v;
+  }
+  return out;
+}
+
+function requestStream(urlStr, options = {}) {
+  const {
+    method = 'GET',
+    headers = {},
+    body = null,
+    timeout = 20000,
+    signal = null,
+    redirectsLeft = MAX_REDIRECTS,
+  } = options;
+
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      reject(new HttpRequestError(0, `无效 URL: ${urlStr}`, urlStr));
+      return;
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http;
+    const reqHeaders = { 'User-Agent': USER_AGENT, ...headers };
+
+    let settled = false;
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = client.request(
+      parsed,
+      {
+        method,
+        headers: reqHeaders,
+        timeout,
+        signal: signal || undefined,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            finishErr(new HttpRequestError(status, '重定向次数过多', urlStr));
+            return;
+          }
+          const nextUrl = new URL(res.headers.location, parsed);
+          let nextHeaders = { ...headers };
+          if (nextUrl.host.toLowerCase() !== parsed.host.toLowerCase()) {
+            nextHeaders = stripHeaderCI(nextHeaders, 'authorization');
+          }
+          const nextMethod = status === 303 && method !== 'HEAD' ? 'GET' : method;
+          const nextBody = nextMethod === 'GET' ? null : body;
+          settled = true;
+          requestStream(nextUrl.toString(), {
+            method: nextMethod,
+            headers: nextHeaders,
+            body: nextBody,
+            timeout,
+            signal,
+            redirectsLeft: redirectsLeft - 1,
+          }).then(resolve, reject);
+          return;
+        }
+
+        if (status >= 400) {
+          const chunks = [];
+          let total = 0;
+          res.on('data', (chunk) => {
+            if (total < 1024) {
+              chunks.push(chunk);
+              total += chunk.length;
+            }
+          });
+          res.on('end', () => {
+            const detail = Buffer.concat(chunks).toString('utf8').trim();
+            finishErr(
+              new HttpRequestError(status, detail || `HTTP ${status}`, urlStr)
+            );
+          });
+          res.on('error', (err) => {
+            finishErr(new HttpRequestError(status, err.message, urlStr));
+          });
+          return;
+        }
+
+        settled = true;
+        resolve({ status, headers: res.headers, stream: res, url: urlStr });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new HttpRequestError(0, '请求超时', urlStr));
+    });
+
+    req.on('error', (err) => {
+      if (err instanceof HttpRequestError) {
+        finishErr(err);
+      } else if (err.name === 'AbortError') {
+        finishErr(err);
+      } else {
+        finishErr(new HttpRequestError(0, `网络请求失败: ${err.message}`, urlStr));
+      }
+    });
+
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function readStreamLimited(stream, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    stream.on('data', (chunk) => {
+      if (done) return;
+      const remain = maxBytes - total;
+      if (remain <= 0) {
+        done = true;
+        stream.destroy();
+        resolve(Buffer.concat(chunks));
+        return;
+      }
+      if (chunk.length > remain) {
+        chunks.push(chunk.subarray(0, remain));
+        total += remain;
+        done = true;
+        stream.destroy();
+        resolve(Buffer.concat(chunks));
+      } else {
+        chunks.push(chunk);
+        total += chunk.length;
+      }
+    });
+    stream.on('end', () => {
+      if (!done) resolve(Buffer.concat(chunks));
+    });
+    stream.on('close', () => {
+      if (!done) resolve(Buffer.concat(chunks));
+    });
+    stream.on('error', (err) => {
+      if (!done) reject(err);
+    });
+  });
+}
+
+async function httpJson(urlStr, options = {}) {
+  const { method = 'GET', headers = {}, body = null, timeout = 15000 } = options;
+  const reqHeaders = { Accept: 'application/json', ...headers };
+  let payload = null;
+  if (body != null) {
+    payload = Buffer.from(JSON.stringify(body), 'utf8');
+    reqHeaders['Content-Type'] = 'application/json';
+    reqHeaders['Content-Length'] = String(payload.length);
+  }
+  const resp = await requestStream(urlStr, {
+    method,
+    headers: reqHeaders,
+    body: payload,
+    timeout,
+  });
+  const buf = await readStreamLimited(resp.stream, 10 * 1024 * 1024);
+  const text = buf.toString('utf8');
+  return {
+    data: text ? JSON.parse(text) : null,
+    headers: resp.headers,
+  };
+}
+
+async function httpText(urlStr, options = {}) {
+  const { headers = {}, timeout = 12000, maxBytes = MAX_README_BYTES } = options;
+  const resp = await requestStream(urlStr, { headers, timeout });
+  const buf = await readStreamLimited(resp.stream, maxBytes);
+  return buf.toString('utf8');
+}
+
+function parseHfInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) {
+    throw new Error('请输入 HuggingFace 模型链接或仓库 ID（例如 Qwen/Qwen2.5-7B-Instruct）');
+  }
+
+  let pathStr = '';
+  if (/^https?:\/\//i.test(text)) {
+    pathStr = new URL(text).pathname;
+  } else if (text.includes('huggingface.co/') || text.includes('hf-mirror.com/')) {
+    pathStr = new URL(`https://${text}`).pathname;
+  } else {
+    pathStr = text.split('?')[0].split('#')[0];
+  }
+
+  const parts = pathStr.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (!parts.length) {
+    throw new Error('无法识别模型仓库 ID');
+  }
+
+  const firstLower = parts[0].toLowerCase();
+  if (firstLower === 'datasets' || firstLower === 'spaces') {
+    throw new Error(`暂不支持 ${firstLower} 仓库，请输入模型 (Model) 链接或仓库 ID`);
+  }
+  if (NON_MODEL_PREFIXES.has(firstLower)) {
+    throw new Error('链接不是有效的 HuggingFace 模型页面');
+  }
+
+  let repoId = '';
+  let revision = null;
+  if (parts.length === 1) {
+    repoId = parts[0];
+  } else if (['tree', 'blob', 'resolve', 'raw'].includes(parts[1])) {
+    repoId = parts[0];
+    if (parts.length >= 3) revision = decodeURIComponent(parts[2]);
+  } else {
+    repoId = `${parts[0]}/${parts[1]}`;
+    if (parts.length >= 4 && ['tree', 'blob', 'resolve', 'raw'].includes(parts[2])) {
+      revision = decodeURIComponent(parts[3]);
+    }
+  }
+
+  if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?$/.test(repoId)) {
+    throw new Error(`无效的模型仓库名称: ${repoId}`);
+  }
+
+  return { repoId, revision };
+}
+
+function stripFrontmatter(readme) {
+  if (!readme.startsWith('---')) return readme;
+  const m = readme.match(/^---\s*\r?\n[\s\S]*?\r?\n---\s*\r?\n?/);
+  return m ? readme.slice(m[0].length) : readme;
+}
+
+function cleanCardLabel(rawLabel, candidateRepo, currentRepoId) {
+  let cleaned = String(rawLabel || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[`*_~]/g, '')
+    .replace(/^[\s"'[\]()]+|[\s"'[\]()]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const candLower = candidateRepo.toLowerCase();
+  const curLower = currentRepoId.toLowerCase();
+  const familyLower = curLower.replace(
+    /(?:-(?:strata|basalt|gguf|fp8|nvfp4|lora|mlx(?:-\d+bit)?))$/i,
+    ''
+  );
+  let suffix = '';
+  for (const basePrefix of [curLower, familyLower]) {
+    if (
+      basePrefix &&
+      candLower.startsWith(basePrefix) &&
+      candLower.length > basePrefix.length &&
+      ['-', '_', '.', '/'].includes(candLower[basePrefix.length])
+    ) {
+      suffix = candidateRepo.slice(basePrefix.length + 1);
+      break;
+    }
+  }
+
+  const cleanedLower = cleaned.toLowerCase();
+  const isShorterSubOfSuffix =
+    Boolean(suffix) &&
+    cleanedLower.length > 0 &&
+    cleanedLower.length < suffix.length &&
+    suffix.toLowerCase().includes(cleanedLower);
+
+  if (
+    !cleaned ||
+    /^https?:\/\//i.test(cleaned) ||
+    cleanedLower === candLower ||
+    isShorterSubOfSuffix
+  ) {
+    return suffix || candidateRepo.split('/').pop();
+  }
+  return cleaned;
+}
+
+function extractCardVersions(readmeText, currentRepoId) {
+  if (!readmeText) return [];
+  const currentNorm = currentRepoId.toLowerCase();
+  const seen = new Set();
+  const versions = [];
+
+  const maybeAdd = (owner, repo, rawLabel = '') => {
+    if (NON_MODEL_PREFIXES.has(owner.toLowerCase())) return;
+    const candidate = `${owner}/${repo}`;
+    const norm = candidate.toLowerCase();
+    if (norm === currentNorm || seen.has(norm)) return;
+    seen.add(norm);
+    versions.push({
+      repo_id: candidate,
+      label: cleanCardLabel(rawLabel, candidate, currentRepoId),
+    });
+  };
+
+  const mdLinkRe =
+    /\[([^\]]{1,80})\]\((https?:\/\/(?:huggingface\.co|hf-mirror\.com)\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)(?:[^)]*)?)\)/g;
+  for (const m of readmeText.matchAll(mdLinkRe)) {
+    const isImage = m.index > 0 && readmeText[m.index - 1] === '!';
+    maybeAdd(m[3], m[4], isImage ? '' : m[1]);
+    if (versions.length >= 20) return versions;
+  }
+
+  const htmlLinkRe =
+    /<a\b[^>]*href=["'](https?:\/\/(?:huggingface\.co|hf-mirror\.com)\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)(?:[^"']*)?)["'][^>]*>([\s\S]{0,120}?)<\/a>/gi;
+  for (const m of readmeText.matchAll(htmlLinkRe)) {
+    maybeAdd(m[2], m[3], m[4]);
+    if (versions.length >= 20) return versions;
+  }
+
+  const bareRe =
+    /https?:\/\/(?:huggingface\.co|hf-mirror\.com)\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)/g;
+  for (const m of readmeText.matchAll(bareRe)) {
+    maybeAdd(m[1], m[2]);
+    if (versions.length >= 20) return versions;
+  }
+
+  return versions;
+}
+
+function buildVariantPresets(files) {
+  if (!files || !files.length) return [];
+  if (
+    files.some((f) => /\.(strata|basalt)$/i.test(f.path))
+  ) {
+    return [];
+  }
+
+  const metaPaths = files
+    .filter((f) => {
+      const base = path.posix.basename(f.path).toLowerCase();
+      return (
+        META_FILENAMES.has(base) ||
+        (!f.path.includes('/') && /\.(json|txt|md)$/i.test(f.path))
+      );
+    })
+    .map((f) => f.path);
+
+  const sizeByPath = new Map(files.map((f) => [f.path, Number(f.size || 0)]));
+  const sumSize = (list) => list.reduce((acc, p) => acc + (sizeByPath.get(p) || 0), 0);
+
+  const ggufGroups = new Map();
+  for (const f of files) {
+    if (!f.path.toLowerCase().endsWith('.gguf')) continue;
+    const stem = path.posix.basename(f.path, path.posix.extname(f.path));
+    const baseStem = stem.replace(GGUF_SHARD_RE, '');
+    const qMatch = baseStem.match(GGUF_QUANT_RE);
+    const label = qMatch ? qMatch[1].toUpperCase() : baseStem;
+    if (!ggufGroups.has(label)) ggufGroups.set(label, []);
+    ggufGroups.get(label).push(f.path);
+  }
+
+  if (
+    ggufGroups.size >= 2 ||
+    (ggufGroups.size === 1 && files.length > ggufGroups.values().next().value.length)
+  ) {
+    return [...ggufGroups.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([label, ggufPaths]) => {
+        const selected = [...new Set([...ggufPaths, ...metaPaths])];
+        return {
+          id: `gguf:${label}`,
+          name: `GGUF ${label}`,
+          description: `${ggufPaths.length} 个权重文件 + 配置文件`,
+          files: selected,
+          size: sumSize(selected),
+        };
+      });
+  }
+
+  const dirGroups = new Map();
+  let hasRootWeights = false;
+  for (const f of files) {
+    if (f.path.includes('/')) {
+      const top = f.path.split('/', 1)[0];
+      if (VARIANT_DIR_NAMES.has(top.toLowerCase())) {
+        if (!dirGroups.has(top)) dirGroups.set(top, []);
+        dirGroups.get(top).push(f.path);
+      }
+    } else if (/\.(safetensors|bin|pt|onnx|gguf)$/i.test(f.path)) {
+      hasRootWeights = true;
+    }
+  }
+
+  if (dirGroups.size >= 2 || (dirGroups.size === 1 && hasRootWeights)) {
+    const presets = [];
+    if (hasRootWeights) {
+      const rootFiles = files
+        .filter(
+          (f) =>
+            !f.path.includes('/') ||
+            !VARIANT_DIR_NAMES.has(f.path.split('/', 1)[0].toLowerCase())
+        )
+        .map((f) => f.path);
+      presets.push({
+        id: 'dir:default',
+        name: '默认主目录版本',
+        description: `${rootFiles.length} 个文件`,
+        files: rootFiles,
+        size: sumSize(rootFiles),
+      });
+    }
+    for (const [folder, folderFiles] of [...dirGroups.entries()].sort(([a], [b]) =>
+      a.localeCompare(b)
+    )) {
+      const selected = [...new Set([...folderFiles, ...metaPaths])];
+      presets.push({
+        id: `dir:${folder}`,
+        name: `${folder} 目录版本`,
+        description: `${folderFiles.length} 个目录文件`,
+        files: selected,
+        size: sumSize(selected),
+      });
+    }
+    return presets;
+  }
+
+  return [];
+}
+
+function parseNextLink(linkHeader) {
+  if (!linkHeader) return null;
+  for (const part of String(linkHeader).split(',')) {
+    if (/rel="?next"?/i.test(part)) {
+      const m = part.match(/<([^>]+)>/);
+      if (m) return m[1];
+    }
+  }
+  return null;
+}
+
+async function fetchHfTree(endpoint, repoId, revision, headers) {
+  const encodedRev = encodeURIComponent(revision);
+  const queue = [''];
+  const files = [];
+  let dirRequests = 0;
+
+  while (queue.length && dirRequests < MAX_TREE_DIRS) {
+    const subPath = queue.shift();
+    const suffix = subPath
+      ? `/${subPath.split('/').map(encodeURIComponent).join('/')}`
+      : '';
+    let nextUrl = `${endpoint}/api/models/${repoId}/tree/${encodedRev}${suffix}`;
+
+    while (nextUrl && dirRequests < MAX_TREE_DIRS) {
+      dirRequests += 1;
+      const { data: entries, headers: respHeaders } = await httpJson(nextUrl, {
+        headers,
+        timeout: 15000,
+      });
+      if (!Array.isArray(entries)) break;
+
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object' || !entry.path) continue;
+        if (entry.type === 'directory') {
+          queue.push(entry.path);
+        } else if (entry.type === 'file') {
+          const size = Number((entry.lfs && entry.lfs.size) || entry.size || 0);
+          files.push({ path: entry.path, size });
+        }
+      }
+      nextUrl = parseNextLink(respHeaders.link);
+    }
+  }
+
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return files;
+}
+
+async function inspectHfModel({
+  repoId,
+  endpoint = DEFAULT_HF_ENDPOINT,
+  token = '',
+  revision = null,
+}) {
+  const cleanEndpoint = endpoint.replace(/\/+$/, '');
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+  const { data: meta } = await httpJson(`${cleanEndpoint}/api/models/${repoId}`, {
+    headers,
+    timeout: 15000,
+  });
+  if (!meta || typeof meta !== 'object') {
+    throw new HttpRequestError(502, '模型接口返回格式无效');
+  }
+
+  const revisions = [];
+  try {
+    const { data: refsData } = await httpJson(
+      `${cleanEndpoint}/api/models/${repoId}/refs`,
+      { headers, timeout: 10000 }
+    );
+    if (refsData && typeof refsData === 'object') {
+      for (const b of refsData.branches || []) {
+        if (b && b.name) revisions.push({ name: b.name, type: 'branch' });
+      }
+      for (const t of refsData.tags || []) {
+        if (t && t.name) revisions.push({ name: t.name, type: 'tag' });
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  if (!revisions.length) {
+    revisions.push({ name: 'main', type: 'branch' });
+  }
+
+  const activeRev = revision || revisions[0].name;
+  if (revision && !revisions.some((r) => r.name === revision)) {
+    revisions.unshift({ name: revision, type: 'ref' });
+  }
+
+  let files = [];
+  try {
+    files = await fetchHfTree(cleanEndpoint, repoId, activeRev, headers);
+  } catch {
+    files = (meta.siblings || [])
+      .filter((s) => s && s.rfilename)
+      .map((s) => ({ path: s.rfilename, size: 0 }));
+  }
+
+  let readmeText = '';
+  try {
+    readmeText = await httpText(
+      `${cleanEndpoint}/${repoId}/raw/${encodeURIComponent(activeRev)}/README.md`,
+      { headers, timeout: 10000 }
+    );
+  } catch {
+    readmeText = '';
+  }
+
+  return {
+    repo_id: meta.id || repoId,
+    author: meta.author || (repoId.includes('/') ? repoId.split('/')[0] : ''),
+    downloads: Number(meta.downloads || 0),
+    likes: Number(meta.likes || 0),
+    pipeline_tag: meta.pipeline_tag || '',
+    gated: Boolean(meta.gated),
+    private: Boolean(meta.private),
+    endpoint: cleanEndpoint,
+    revision: activeRev,
+    revisions,
+    files,
+    total_size: files.reduce((acc, f) => acc + Number(f.size || 0), 0),
+    presets: buildVariantPresets(files),
+    card_versions: extractCardVersions(readmeText, repoId),
+    card_excerpt: stripFrontmatter(readmeText).trim().slice(0, 48000),
+  };
+}
+
+function normalizeModelName(name) {
+  return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+async function probeModelscopeRepo(candidate, modelscopeBase) {
+  try {
+    const { data: payload } = await httpJson(
+      `${modelscopeBase}/api/v1/models/${candidate}`,
+      { timeout: 8000 }
+    );
+    if (!payload || typeof payload !== 'object') return null;
+    if (payload.Code !== 200 && payload.Success !== true) return null;
+    if (!payload.Data || typeof payload.Data !== 'object' || !Object.keys(payload.Data).length) {
+      return null;
+    }
+    const defaultRev = payload.Data.Revision || payload.Data.DefaultBranch || 'master';
+    return { repo_id: candidate, default_revision: String(defaultRev) };
+  } catch {
+    return null;
+  }
+}
+
+async function checkModelscopeMirror(repoId, modelscopeBase = DEFAULT_MODELSCOPE_BASE) {
+  const base = modelscopeBase.replace(/\/+$/, '');
+  const modelName = repoId.includes('/') ? repoId.split('/', 2)[1] : repoId;
+
+  if (repoId.includes('/')) {
+    const exact = await probeModelscopeRepo(repoId, base);
+    if (exact) {
+      return {
+        found: true,
+        match_type: 'exact',
+        repo_id: exact.repo_id,
+        url: `${base}/models/${exact.repo_id}`,
+        default_revision: exact.default_revision,
+      };
+    }
+  }
+
+  for (const org of ['LLM-Research', 'AI-ModelScope']) {
+    const cand = `${org}/${modelName}`;
+    if (cand.toLowerCase() === repoId.toLowerCase()) continue;
+    const hit = await probeModelscopeRepo(cand, base);
+    if (hit) {
+      return {
+        found: true,
+        match_type: 'candidate',
+        repo_id: hit.repo_id,
+        url: `${base}/models/${hit.repo_id}`,
+        default_revision: hit.default_revision,
+      };
+    }
+  }
+
+  try {
+    const { data: searchResp } = await httpJson(`${base}/api/v1/dolphin/models`, {
+      method: 'PUT',
+      body: {
+        Name: modelName,
+        PageSize: 6,
+        PageNumber: 1,
+        SortBy: 'Downloads',
+      },
+      timeout: 8000,
+    });
+    const models = searchResp?.Data?.Model?.Models || [];
+    const targetNorm = normalizeModelName(modelName);
+    for (const item of models) {
+      if (!item || !item.Path || !item.Name) continue;
+      if (normalizeModelName(item.Name) === targetNorm) {
+        const msId = `${item.Path}/${item.Name}`;
+        return {
+          found: true,
+          match_type: msId.toLowerCase() === repoId.toLowerCase() ? 'exact' : 'candidate',
+          repo_id: msId,
+          url: `${base}/models/${msId}`,
+          default_revision: 'master',
+        };
+      }
+    }
+  } catch {
+    return { found: false };
+  }
+
+  return { found: false };
+}
+
+async function fetchModelscopeFiles(
+  msRepoId,
+  revision = null,
+  modelscopeBase = DEFAULT_MODELSCOPE_BASE
+) {
+  const base = modelscopeBase.replace(/\/+$/, '');
+  const revisions = revision ? [revision] : ['master', 'main'];
+  let lastErr = null;
+
+  for (const rev of revisions) {
+    if (!rev) continue;
+    const url = `${base}/api/v1/models/${msRepoId}/repo/files?Revision=${encodeURIComponent(
+      rev
+    )}&Recursive=True`;
+    try {
+      const { data: payload } = await httpJson(url, { timeout: 15000 });
+      const rawFiles = payload?.Data?.Files;
+      if (!Array.isArray(rawFiles)) continue;
+      const files = rawFiles
+        .filter((e) => e && (!e.Type || e.Type === 'blob') && (e.Path || e.Name))
+        .map((e) => ({ path: e.Path || e.Name, size: Number(e.Size || 0) }))
+        .sort((a, b) => a.path.localeCompare(b.path));
+      return {
+        repo_id: msRepoId,
+        revision: rev,
+        files,
+        total_size: files.reduce((acc, f) => acc + f.size, 0),
+        presets: buildVariantPresets(files),
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (lastErr) throw lastErr;
+  throw new HttpRequestError(404, `无法获取 ModelScope 仓库 ${msRepoId} 的文件列表`);
+}
+
+function safeTargetPath(baseDir, relPath) {
+  if (!relPath || typeof relPath !== 'string') {
+    throw new Error('文件路径为空');
+  }
+  const norm = relPath.replace(/\\/g, '/').trim();
+  const firstSeg = norm.split('/')[0];
+  if (norm.startsWith('/') || firstSeg.includes(':')) {
+    throw new Error(`非法的绝对文件路径: ${relPath}`);
+  }
+  const parts = norm.split('/').filter(Boolean);
+  if (!parts.length || parts.some((p) => p === '.' || p === '..')) {
+    throw new Error(`非法的文件路径: ${relPath}`);
+  }
+  const baseResolved = path.resolve(baseDir);
+  const target = path.resolve(baseResolved, ...parts);
+  const rel = path.relative(baseResolved, target);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`文件路径越界: ${relPath}`);
+  }
+  return target;
+}
+
+function sanitizeRepoDirname(repoId) {
+  return String(repoId).trim().replace(/\//g, '--').replace(/[<>:"\\|?*]/g, '_');
+}
+
+class DownloadManager {
+  constructor({ onChange, storePath = null, multipartMinBytes = 16 * 1024 * 1024 } = {}) {
+    this.tasks = new Map();
+    this.onChange = typeof onChange === 'function' ? onChange : null;
+    this.storePath = storePath ? path.resolve(storePath) : null;
+    this.multipartMinBytes = multipartMinBytes;
+    this._lastEmitAt = 0;
+    this._lastSaveAt = 0;
+    this._loadTasks();
+  }
+
+  _serializeTask(task) {
+    return {
+      id: task.id,
+      repo_id: task.repo_id,
+      source: task.source,
+      endpoint: task.endpoint,
+      revision: task.revision,
+      target_dir: task.target_dir,
+      files: task.files,
+      max_concurrent_files: task.max_concurrent_files,
+      threads_per_file: task.threads_per_file,
+      status: task.status,
+      total_bytes: task.total_bytes,
+      downloaded_bytes: task.downloaded_bytes,
+      completed_files: task.completed_files,
+      total_files: task.total_files,
+      error: task.error,
+      created_at: task.created_at,
+    };
+  }
+
+  _saveTasks(force = false) {
+    if (!this.storePath) return;
+    const now = Date.now();
+    if (!force && now - this._lastSaveAt < 1500) return;
+    this._lastSaveAt = now;
+    try {
+      const payload = [...this.tasks.values()].map((t) => this._serializeTask(t));
+      fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
+      const tmpPath = `${this.storePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+      fs.renameSync(tmpPath, this.storePath);
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  _scanTaskDiskProgress(task) {
+    if (task.status === 'cancelled') return;
+    let downloaded = 0;
+    let completed = 0;
+    for (const f of task.files) {
+      try {
+        const expected = Number(f.size || 0);
+        const finalPath = safeTargetPath(task.target_dir, f.path);
+        const partPath = `${finalPath}.part`;
+        const metaPath = `${partPath}.meta.json`;
+        if (fs.existsSync(finalPath)) {
+          const st = fs.statSync(finalPath);
+          if (expected === 0 || st.size === expected) {
+            downloaded += st.size;
+            completed += 1;
+            continue;
+          }
+        }
+        const meta = expected > 0 ? this._readMeta(metaPath, expected) : null;
+        if (meta) {
+          downloaded += meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
+        } else if (fs.existsSync(partPath)) {
+          downloaded += fs.statSync(partPath).size;
+        }
+      } catch {
+        // Ignore individual file stat errors
+      }
+    }
+    task.downloaded_bytes = downloaded;
+    task.completed_files = completed;
+  }
+
+  _loadTasks() {
+    if (!this.storePath || !fs.existsSync(this.storePath)) return;
+    let normalized = false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.storePath, 'utf8'));
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (!item || typeof item !== 'object' || !item.id || !item.repo_id || !Array.isArray(item.files)) {
+          continue;
+        }
+        let status = String(item.status || 'paused');
+        const wasActive = status === 'downloading' || status === 'queued';
+        if (wasActive) {
+          status = 'paused';
+          normalized = true;
+        }
+        const task = {
+          id: String(item.id),
+          repo_id: String(item.repo_id),
+          source: String(item.source || 'huggingface'),
+          endpoint: String(item.endpoint || DEFAULT_HF_ENDPOINT).replace(/\/+$/, ''),
+          revision: String(item.revision || 'main'),
+          target_dir: String(item.target_dir || ''),
+          files: item.files.map((f) => ({
+            path: String(f.path || ''),
+            size: Number(f.size || 0),
+          })),
+          token: '',
+          max_concurrent_files: clampInt(item.max_concurrent_files, 1, 8, 3),
+          threads_per_file: clampInt(item.threads_per_file, 1, 16, 4),
+          status,
+          total_bytes: Number(item.total_bytes || 0),
+          downloaded_bytes: Number(item.downloaded_bytes || 0),
+          current_file: '',
+          activeFiles: new Map(),
+          completed_files: Number(item.completed_files || 0),
+          total_files: Number(item.total_files || item.files.length),
+          speed_bps: 0,
+          eta_seconds: status === 'completed' ? 0 : null,
+          error: String(item.error || ''),
+          created_at: Number(item.created_at || Date.now()),
+          pauseRequested: status === 'paused',
+          cancelRequested: status === 'cancelled',
+          abortControllers: new Set(),
+          runningPromise: null,
+        };
+        this._scanTaskDiskProgress(task);
+        this.tasks.set(task.id, task);
+      }
+    } catch {
+      return;
+    }
+    if (normalized) {
+      this._saveTasks(true);
+    }
+  }
+
+  static buildFileUrl(source, endpoint, repoId, revision, filePath) {
+    const base = endpoint.replace(/\/+$/, '');
+    const encRev = encodeURIComponent(revision);
+    if (source === 'modelscope') {
+      return `${base}/api/v1/models/${repoId}/repo?Revision=${encRev}&FilePath=${encodeURIComponent(
+        filePath
+      )}`;
+    }
+    const encPath = filePath.split('/').map(encodeURIComponent).join('/');
+    return `${base}/${repoId}/resolve/${encRev}/${encPath}`;
+  }
+
+  _snapshot(task) {
+    const activeFiles = [...task.activeFiles.values()];
+    return {
+      id: task.id,
+      repo_id: task.repo_id,
+      source: task.source,
+      endpoint: task.endpoint,
+      revision: task.revision,
+      target_dir: task.target_dir,
+      status: task.status,
+      total_bytes: task.total_bytes,
+      downloaded_bytes: task.downloaded_bytes,
+      current_file: activeFiles.length ? activeFiles[0].path : task.current_file,
+      active_files: activeFiles,
+      max_concurrent_files: task.max_concurrent_files,
+      threads_per_file: task.threads_per_file,
+      completed_files: task.completed_files,
+      total_files: task.total_files,
+      speed_bps: Math.round(task.speed_bps * 10) / 10,
+      eta_seconds:
+        task.eta_seconds != null ? Math.round(task.eta_seconds * 10) / 10 : null,
+      error: task.error,
+      created_at: task.created_at,
+    };
+  }
+
+  _emit(force = false) {
+    this._saveTasks(force);
+    if (!this.onChange) return;
+    const now = Date.now();
+    if (!force && now - this._lastEmitAt < 180) return;
+    this._lastEmitAt = now;
+    this.onChange(this.listTasks());
+  }
+
+  listTasks() {
+    return [...this.tasks.values()]
+      .map((t) => this._snapshot(t))
+      .sort((a, b) => b.created_at - a.created_at);
+  }
+
+  startDownload({
+    repoId,
+    source,
+    endpoint,
+    revision,
+    files,
+    downloadDir,
+    token = '',
+    maxConcurrentFiles = 3,
+    threadsPerFile = 4,
+  }) {
+    if (!Array.isArray(files) || !files.length) {
+      throw new Error('未选择任何要下载的文件');
+    }
+    const baseDir = path.resolve(expandHome(downloadDir));
+    const targetDir = path.join(baseDir, sanitizeRepoDirname(repoId));
+    const validatedFiles = files.map((f) => {
+      const fpath = String(f.path || '');
+      safeTargetPath(targetDir, fpath);
+      return { path: fpath, size: Number(f.size || 0) };
+    });
+
+    const task = {
+      id: crypto.randomBytes(5).toString('hex'),
+      repo_id: repoId,
+      source,
+      endpoint: endpoint.replace(/\/+$/, ''),
+      revision,
+      target_dir: targetDir,
+      files: validatedFiles,
+      token: source === 'modelscope' ? '' : token,
+      max_concurrent_files: clampInt(maxConcurrentFiles, 1, 8, 3),
+      threads_per_file: clampInt(threadsPerFile, 1, 16, 4),
+      status: 'queued',
+      total_bytes: validatedFiles.reduce((acc, f) => acc + f.size, 0),
+      downloaded_bytes: 0,
+      current_file: '',
+      activeFiles: new Map(),
+      completed_files: 0,
+      total_files: validatedFiles.length,
+      speed_bps: 0,
+      eta_seconds: null,
+      error: '',
+      created_at: Date.now(),
+      pauseRequested: false,
+      cancelRequested: false,
+      abortControllers: new Set(),
+      runningPromise: null,
+    };
+
+    this.tasks.set(task.id, task);
+    this._emit(true);
+    task.runningPromise = this._runTask(task);
+    return this._snapshot(task);
+  }
+
+  _readMeta(metaPath, expectedSize) {
+    if (!fs.existsSync(metaPath)) return null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (
+        raw &&
+        Number(raw.totalSize) === expectedSize &&
+        Array.isArray(raw.chunks) &&
+        raw.chunks.length > 0 &&
+        raw.chunks.every(
+          (c) =>
+            Number.isInteger(c.start) &&
+            Number.isInteger(c.end) &&
+            Number.isInteger(c.current) &&
+            c.current >= c.start &&
+            c.current <= c.end + 1
+        )
+      ) {
+        return raw;
+      }
+    } catch {
+      // Ignore invalid meta file
+    }
+    return null;
+  }
+
+  async _probeRangeSupport(task, url) {
+    const ac = new AbortController();
+    task.abortControllers.add(ac);
+    try {
+      const headers = { Range: 'bytes=0-0' };
+      if (task.token) headers.Authorization = `Bearer ${task.token}`;
+      const resp = await requestStream(url, {
+        headers,
+        timeout: 20000,
+        signal: ac.signal,
+      });
+      resp.stream.resume();
+      const cr = String(resp.headers['content-range'] || '');
+      const match = cr.match(/bytes\s+0-0\/(\d+)/i);
+      if (resp.status === 206 && match) {
+        return { supportsRange: true, totalSize: Number(match[1]) };
+      }
+      return { supportsRange: false, totalSize: 0 };
+    } catch (err) {
+      if (task.cancelRequested || task.pauseRequested) throw err;
+      return { supportsRange: false, totalSize: 0 };
+    } finally {
+      task.abortControllers.delete(ac);
+    }
+  }
+
+  async _downloadFileMultipart(task, f, url, finalPath, partPath, totalSize, onDeltaBytes) {
+    const metaPath = `${partPath}.meta.json`;
+    let meta = this._readMeta(metaPath, totalSize);
+
+    if (!meta && fs.existsSync(partPath)) {
+      const stat = await fs.promises.stat(partPath);
+      if (stat.size > 0 && stat.size < totalSize) {
+        return false;
+      }
+    }
+
+    let fh;
+    if (!meta) {
+      const numThreads = Math.min(task.threads_per_file, totalSize);
+      const baseChunk = Math.floor(totalSize / numThreads);
+      const chunks = [];
+      let cursor = 0;
+      for (let i = 0; i < numThreads; i++) {
+        const end = i === numThreads - 1 ? totalSize - 1 : cursor + baseChunk - 1;
+        chunks.push({ start: cursor, end, current: cursor });
+        cursor = end + 1;
+      }
+      meta = { totalSize, chunks };
+      fh = await fs.promises.open(partPath, 'w+');
+      await fh.truncate(totalSize);
+      await fs.promises.writeFile(metaPath, JSON.stringify(meta), 'utf8');
+    } else {
+      fh = await fs.promises.open(partPath, 'r+');
+    }
+
+    task.activeFiles.set(f.path, { path: f.path, threads: meta.chunks.length });
+    this._emit(true);
+
+    let lastMetaWrite = Date.now();
+    let metaWriteChain = Promise.resolve();
+    const saveMeta = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastMetaWrite < 1200) return metaWriteChain;
+      lastMetaWrite = now;
+      const snapshot = JSON.stringify(meta);
+      metaWriteChain = metaWriteChain
+        .then(() => fs.promises.writeFile(metaPath, snapshot, 'utf8'))
+        .catch(() => {});
+      return metaWriteChain;
+    };
+
+    const runChunk = async (chunk) => {
+      let retries = 0;
+      while (chunk.current <= chunk.end) {
+        if (task.cancelRequested || task.pauseRequested) return;
+        const ac = new AbortController();
+        task.abortControllers.add(ac);
+        try {
+          const headers = { Range: `bytes=${chunk.current}-${chunk.end}` };
+          if (task.token) headers.Authorization = `Bearer ${task.token}`;
+          const resp = await requestStream(url, {
+            headers,
+            timeout: 30000,
+            signal: ac.signal,
+          });
+          if (resp.status !== 206) {
+            resp.stream.destroy();
+            throw new Error(`服务器未返回 206 分片响应 (HTTP ${resp.status})`);
+          }
+
+          let pos = chunk.current;
+          await new Promise((resolve, reject) => {
+            let done = false;
+            let writing = Promise.resolve();
+            const fail = (err) => {
+              if (done) return;
+              done = true;
+              resp.stream.destroy();
+              reject(err);
+            };
+
+            resp.stream.on('data', (buf) => {
+              if (done) return;
+              const remain = chunk.end - pos + 1;
+              if (remain <= 0) {
+                resp.stream.destroy();
+                return;
+              }
+              const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
+              const writeOffset = pos;
+              pos += slice.length;
+              resp.stream.pause();
+              writing = writing
+                .then(async () => {
+                  if (task.cancelRequested || task.pauseRequested) {
+                    throw new Error('ABORTED');
+                  }
+                  let written = 0;
+                  while (written < slice.length) {
+                    const res = await fh.write(
+                      slice,
+                      written,
+                      slice.length - written,
+                      writeOffset + written
+                    );
+                    written += res.bytesWritten;
+                  }
+                  chunk.current = writeOffset + slice.length;
+                  onDeltaBytes(slice.length);
+                  saveMeta(false);
+                  if (!done && !task.cancelRequested && !task.pauseRequested) {
+                    resp.stream.resume();
+                  }
+                })
+                .catch(fail);
+            });
+
+            resp.stream.on('end', () => {
+              writing
+                .then(() => {
+                  if (!done) {
+                    done = true;
+                    resolve();
+                  }
+                })
+                .catch(fail);
+            });
+
+            resp.stream.on('close', () => {
+              writing
+                .then(() => {
+                  if (!done) {
+                    done = true;
+                    resolve();
+                  }
+                })
+                .catch(fail);
+            });
+
+            resp.stream.on('error', fail);
+          });
+          retries = 0;
+        } catch (err) {
+          if (task.cancelRequested || task.pauseRequested) return;
+          retries += 1;
+          if (retries > 3) throw err;
+        } finally {
+          task.abortControllers.delete(ac);
+        }
+      }
+    };
+
+    try {
+      const results = await Promise.allSettled(meta.chunks.map((c) => runChunk(c)));
+      const rejected = results.find((r) => r.status === 'rejected');
+      if (rejected && !task.cancelRequested && !task.pauseRequested) {
+        throw rejected.reason;
+      }
+    } finally {
+      if (!task.cancelRequested) {
+        await saveMeta(true);
+      }
+      await fh.close();
+    }
+
+    if (task.cancelRequested || task.pauseRequested) {
+      return true;
+    }
+
+    await fs.promises.rename(partPath, finalPath);
+    await fs.promises.rm(metaPath, { force: true });
+    return true;
+  }
+
+  async _downloadFileSingle(task, f, url, finalPath, partPath, expected, resetFileBytes) {
+    let offset = 0;
+    if (fs.existsSync(partPath)) {
+      offset = (await fs.promises.stat(partPath)).size;
+    }
+
+    if (expected > 0 && offset === expected) {
+      await fs.promises.rename(partPath, finalPath);
+      resetFileBytes(f.path, expected);
+      return;
+    }
+
+    task.activeFiles.set(f.path, { path: f.path, threads: 1 });
+    this._emit(true);
+
+    const downloadOne = async (startOffset) => {
+      const headers = {};
+      if (task.token) headers.Authorization = `Bearer ${task.token}`;
+      if (startOffset > 0) headers.Range = `bytes=${startOffset}-`;
+
+      const ac = new AbortController();
+      task.abortControllers.add(ac);
+      let resp;
+      try {
+        resp = await requestStream(url, {
+          headers,
+          timeout: 30000,
+          signal: ac.signal,
+        });
+      } catch (err) {
+        task.abortControllers.delete(ac);
+        if (err instanceof HttpRequestError && err.status === 416 && startOffset > 0) {
+          return downloadOne(0);
+        }
+        throw err;
+      }
+
+      const append = resp.status === 206 && startOffset > 0;
+      let fileBytes = append ? startOffset : 0;
+      resetFileBytes(f.path, fileBytes);
+
+      if (expected === 0 && resp.headers['content-length']) {
+        const cl = Number(resp.headers['content-length']);
+        if (Number.isFinite(cl) && cl > 0) {
+          task.total_bytes += fileBytes + cl;
+        }
+      }
+
+      const outStream = fs.createWriteStream(partPath, {
+        flags: append ? 'a' : 'w',
+      });
+
+      try {
+        await new Promise((resolve, reject) => {
+          let finished = false;
+          const cleanupAndReject = (err) => {
+            if (finished) return;
+            finished = true;
+            outStream.close(() => reject(err));
+          };
+
+          resp.stream.on('data', (chunk) => {
+            fileBytes += chunk.length;
+            resetFileBytes(f.path, fileBytes);
+
+            if (!outStream.write(chunk)) {
+              resp.stream.pause();
+              outStream.once('drain', () => resp.stream.resume());
+            }
+          });
+
+          resp.stream.on('end', () => {
+            if (finished) return;
+            finished = true;
+            outStream.end(() => resolve(fileBytes));
+          });
+
+          resp.stream.on('error', cleanupAndReject);
+          outStream.on('error', cleanupAndReject);
+        });
+      } finally {
+        task.abortControllers.delete(ac);
+      }
+
+      return fileBytes;
+    };
+
+    await downloadOne(offset);
+    if (!task.cancelRequested && !task.pauseRequested) {
+      await fs.promises.rename(partPath, finalPath);
+    }
+  }
+
+  async _runTask(task) {
+    const targetRoot = task.target_dir;
+    try {
+      await fs.promises.mkdir(targetRoot, { recursive: true });
+    } catch (err) {
+      task.status = 'error';
+      task.error = `无法创建下载目录: ${err.message}`;
+      this._emit(true);
+      return;
+    }
+
+    if (task.cancelRequested) {
+      task.status = 'cancelled';
+      this._emit(true);
+      return;
+    }
+    if (task.pauseRequested) {
+      task.status = 'paused';
+      this._emit(true);
+      return;
+    }
+
+    task.status = 'downloading';
+    task.error = '';
+    task.activeFiles.clear();
+
+    const fileBytesMap = new Map();
+    const pendingFiles = [];
+    let completedFiles = 0;
+
+    for (const f of task.files) {
+      const expected = Number(f.size || 0);
+      const finalPath = safeTargetPath(targetRoot, f.path);
+      const partPath = `${finalPath}.part`;
+      const metaPath = `${partPath}.meta.json`;
+
+      if (fs.existsSync(finalPath)) {
+        const stat = await fs.promises.stat(finalPath);
+        if (expected === 0 || stat.size === expected) {
+          fileBytesMap.set(f.path, stat.size);
+          completedFiles += 1;
+          continue;
+        }
+      }
+
+      const meta = expected > 0 ? this._readMeta(metaPath, expected) : null;
+      if (meta) {
+        const doneBytes = meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
+        fileBytesMap.set(f.path, doneBytes);
+      } else if (fs.existsSync(partPath)) {
+        fileBytesMap.set(f.path, (await fs.promises.stat(partPath)).size);
+      } else {
+        fileBytesMap.set(f.path, 0);
+      }
+      pendingFiles.push(f);
+    }
+
+    let totalDownloaded = [...fileBytesMap.values()].reduce((a, b) => a + b, 0);
+    task.completed_files = completedFiles;
+    task.downloaded_bytes = totalDownloaded;
+    this._emit(true);
+
+    let windowStart = Date.now();
+    let windowBytes = 0;
+    const updateSpeed = () => {
+      const now = Date.now();
+      const elapsed = (now - windowStart) / 1000;
+      if (elapsed >= 0.3) {
+        task.speed_bps = windowBytes / elapsed;
+        const remaining = Math.max(0, task.total_bytes - task.downloaded_bytes);
+        task.eta_seconds =
+          task.speed_bps > 0 && task.total_bytes > 0 ? remaining / task.speed_bps : null;
+        if (elapsed >= 2.0) {
+          windowStart = now;
+          windowBytes = 0;
+        }
+      }
+    };
+
+    const addDeltaBytes = (filePath, delta) => {
+      fileBytesMap.set(filePath, (fileBytesMap.get(filePath) || 0) + delta);
+      totalDownloaded += delta;
+      windowBytes += delta;
+      task.downloaded_bytes = totalDownloaded;
+      updateSpeed();
+      this._emit();
+    };
+
+    const resetFileBytes = (filePath, newVal) => {
+      const prev = fileBytesMap.get(filePath) || 0;
+      const diff = newVal - prev;
+      fileBytesMap.set(filePath, newVal);
+      totalDownloaded += diff;
+      if (diff > 0) windowBytes += diff;
+      task.downloaded_bytes = totalDownloaded;
+      updateSpeed();
+      this._emit();
+    };
+
+    try {
+      const queue = [...pendingFiles];
+      let firstError = null;
+
+      const worker = async () => {
+        while (!firstError && !task.pauseRequested && !task.cancelRequested) {
+          const f = queue.shift();
+          if (!f) break;
+
+          const expected = Number(f.size || 0);
+          const finalPath = safeTargetPath(targetRoot, f.path);
+          const partPath = `${finalPath}.part`;
+          await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
+
+          const url = DownloadManager.buildFileUrl(
+            task.source,
+            task.endpoint,
+            task.repo_id,
+            task.revision,
+            f.path
+          );
+
+          try {
+            let handled = false;
+            if (task.threads_per_file > 1 && expected >= this.multipartMinBytes) {
+              const probe = await this._probeRangeSupport(task, url);
+              if (task.pauseRequested || task.cancelRequested) break;
+              if (probe.supportsRange && probe.totalSize === expected) {
+                handled = await this._downloadFileMultipart(
+                  task,
+                  f,
+                  url,
+                  finalPath,
+                  partPath,
+                  expected,
+                  (delta) => addDeltaBytes(f.path, delta)
+                );
+              }
+            }
+
+            if (!handled && !task.pauseRequested && !task.cancelRequested) {
+              await this._downloadFileSingle(
+                task,
+                f,
+                url,
+                finalPath,
+                partPath,
+                expected,
+                resetFileBytes
+              );
+            }
+
+            if (task.pauseRequested || task.cancelRequested) break;
+
+            task.activeFiles.delete(f.path);
+            task.completed_files += 1;
+            this._emit(true);
+          } catch (err) {
+            task.activeFiles.delete(f.path);
+            if (!task.pauseRequested && !task.cancelRequested && !firstError) {
+              firstError = err;
+              for (const ac of task.abortControllers) ac.abort();
+            }
+            break;
+          }
+        }
+      };
+
+      const workerCount = Math.min(task.max_concurrent_files, queue.length);
+      if (workerCount > 0) {
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      }
+
+      if (firstError) throw firstError;
+
+      if (task.cancelRequested) {
+        task.status = 'cancelled';
+        task.speed_bps = 0;
+        task.eta_seconds = null;
+        this._emit(true);
+        return;
+      }
+      if (task.pauseRequested) {
+        task.status = 'paused';
+        task.speed_bps = 0;
+        task.eta_seconds = null;
+        this._emit(true);
+        return;
+      }
+
+      task.status = 'completed';
+      task.current_file = '';
+      task.activeFiles.clear();
+      task.speed_bps = 0;
+      task.eta_seconds = 0;
+      if (task.total_bytes === 0) task.total_bytes = task.downloaded_bytes;
+      this._emit(true);
+    } catch (err) {
+      if (task.cancelRequested) {
+        task.status = 'cancelled';
+      } else if (task.pauseRequested) {
+        task.status = 'paused';
+      } else {
+        task.status = 'error';
+        task.error = err.message || String(err);
+      }
+      task.activeFiles.clear();
+      task.speed_bps = 0;
+      task.eta_seconds = null;
+      this._emit(true);
+    }
+  }
+
+  async _cleanupParts(task) {
+    for (const f of task.files) {
+      try {
+        const part = `${safeTargetPath(task.target_dir, f.path)}.part`;
+        await fs.promises.rm(part, { force: true });
+        await fs.promises.rm(`${part}.meta.json`, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
+  pause(taskId) {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`任务不存在: ${taskId}`);
+    if (task.status === 'queued' || task.status === 'downloading') {
+      task.pauseRequested = true;
+      task.status = 'paused';
+      task.speed_bps = 0;
+      task.eta_seconds = null;
+      for (const ac of task.abortControllers) ac.abort();
+      this._emit(true);
+    }
+    return this._snapshot(task);
+  }
+
+  resume(taskId, options = {}) {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`任务不存在: ${taskId}`);
+    if (task.status !== 'paused' && task.status !== 'error') {
+      return this._snapshot(task);
+    }
+    if (options && typeof options === 'object') {
+      if (options.token !== undefined && task.source !== 'modelscope') {
+        task.token = String(options.token || '');
+      }
+      if (options.maxConcurrentFiles !== undefined) {
+        task.max_concurrent_files = clampInt(
+          options.maxConcurrentFiles,
+          1,
+          8,
+          task.max_concurrent_files
+        );
+      }
+      if (options.threadsPerFile !== undefined) {
+        task.threads_per_file = clampInt(
+          options.threadsPerFile,
+          1,
+          16,
+          task.threads_per_file
+        );
+      }
+    }
+    task.pauseRequested = false;
+    task.cancelRequested = false;
+    task.status = 'queued';
+    task.error = '';
+    this._emit(true);
+    task.runningPromise = this._runTask(task);
+    return this._snapshot(task);
+  }
+
+  cancel(taskId) {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`任务不存在: ${taskId}`);
+    task.cancelRequested = true;
+    task.status = 'cancelled';
+    task.speed_bps = 0;
+    task.eta_seconds = null;
+    for (const ac of task.abortControllers) ac.abort();
+    const wait = task.runningPromise || Promise.resolve();
+    wait
+      .catch(() => {})
+      .finally(() => this._cleanupParts(task));
+    this._emit(true);
+    return this._snapshot(task);
+  }
+
+  remove(taskId) {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`任务不存在: ${taskId}`);
+    if (task.status === 'downloading' || task.status === 'queued') {
+      throw new Error('请先暂停或取消正在进行的下载任务');
+    }
+    this.tasks.delete(taskId);
+    this._emit(true);
+    return { removed: taskId };
+  }
+
+  shutdown() {
+    for (const task of this.tasks.values()) {
+      if (task.status === 'downloading' || task.status === 'queued') {
+        task.pauseRequested = true;
+        task.status = 'paused';
+        task.speed_bps = 0;
+        task.eta_seconds = null;
+        for (const ac of task.abortControllers) ac.abort();
+      }
+    }
+    this._saveTasks(true);
+  }
+}
+
+function execFileText(cmd, args, timeout = 2500) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout, windowsHide: true }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve(String(stdout || ''));
+    });
+  });
+}
+
+async function detectHardware() {
+  const platform = process.platform;
+  const arch = process.arch;
+  const ramGb = Math.max(1, Math.round(os.totalmem() / 1024 ** 3));
+  const cpuModel = (os.cpus()[0] && os.cpus()[0].model ? os.cpus()[0].model : '').trim();
+
+  if (platform === 'darwin' && arch === 'arm64') {
+    const gpuName = cpuModel || 'Apple Silicon';
+    return {
+      platform,
+      arch,
+      ram_gb: ramGb,
+      cpu_model: cpuModel,
+      is_apple_silicon: true,
+      gpu_vendor: 'apple',
+      gpu_name: gpuName,
+      gpu_count: 1,
+      vram_gb: ramGb,
+      total_vram_gb: ramGb,
+      unified_memory: true,
+      is_blackwell: false,
+      compute_cap: null,
+      summary: `${gpuName} · ${ramGb} GB 统一内存`,
+    };
+  }
+
+  try {
+    const out = await execFileText(
+      'nvidia-smi',
+      ['--query-gpu=name,memory.total,compute_cap', '--format=csv,noheader,nounits'],
+      2500
+    );
+    const gpus = out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const parts = line.split(',').map((s) => s.trim());
+        const name = parts[0] || 'NVIDIA GPU';
+        const mib = Number(parts[1] || 0);
+        const cc = Number.parseFloat(parts[2] || '0');
+        return {
+          name,
+          vram_gb: Number.isFinite(mib) && mib > 0 ? Math.round(mib / 1024) : 0,
+          compute_cap: Number.isFinite(cc) && cc > 0 ? cc : null,
+        };
+      })
+      .filter((g) => g.vram_gb > 0 || g.name);
+
+    if (gpus.length) {
+      const maxVram = Math.max(...gpus.map((g) => g.vram_gb));
+      const totalVram = gpus.reduce((acc, g) => acc + g.vram_gb, 0);
+      const maxCc = gpus.reduce(
+        (acc, g) => (g.compute_cap != null && g.compute_cap > acc ? g.compute_cap : acc),
+        0
+      );
+      const isBlackwell = gpus.some(
+        (g) =>
+          (g.compute_cap != null && g.compute_cap >= 12.0) ||
+          /RTX\s*50\d{2}|B100|B200|GB200|Blackwell/i.test(g.name)
+      );
+      const gpuName = gpus.length > 1 ? `${gpus[0].name} ×${gpus.length}` : gpus[0].name;
+      return {
+        platform,
+        arch,
+        ram_gb: ramGb,
+        cpu_model: cpuModel,
+        is_apple_silicon: false,
+        gpu_vendor: 'nvidia',
+        gpu_name: gpuName,
+        gpu_count: gpus.length,
+        vram_gb: maxVram || null,
+        total_vram_gb: totalVram || null,
+        unified_memory: false,
+        is_blackwell: isBlackwell,
+        compute_cap: maxCc || null,
+        summary: maxVram
+          ? `${gpuName} (${maxVram} GB VRAM) · ${ramGb} GB 内存`
+          : `${gpuName} · ${ramGb} GB 内存`,
+      };
+    }
+  } catch {
+    // nvidia-smi unavailable
+  }
+
+  if (platform === 'win32') {
+    try {
+      const psOut = await execFileText(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          'Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress',
+        ],
+        3000
+      );
+      const parsed = JSON.parse(psOut.trim() || 'null');
+      const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+      const sorted = list
+        .filter((x) => x && x.Name)
+        .sort((a, b) => Number(b.AdapterRAM || 0) - Number(a.AdapterRAM || 0));
+      if (sorted.length) {
+        const gpuName = String(sorted[0].Name).trim();
+        const vendor = /radeon|amd/i.test(gpuName)
+          ? 'amd'
+          : /intel/i.test(gpuName)
+            ? 'intel'
+            : 'other';
+        return {
+          platform,
+          arch,
+          ram_gb: ramGb,
+          cpu_model: cpuModel,
+          is_apple_silicon: false,
+          gpu_vendor: vendor,
+          gpu_name: gpuName,
+          gpu_count: sorted.length,
+          vram_gb: null,
+          total_vram_gb: null,
+          unified_memory: false,
+          is_blackwell: false,
+          compute_cap: null,
+          summary: `${gpuName} · ${ramGb} GB 内存`,
+        };
+      }
+    } catch {
+      // WMI fallback failed
+    }
+  }
+
+  return {
+    platform,
+    arch,
+    ram_gb: ramGb,
+    cpu_model: cpuModel,
+    is_apple_silicon: false,
+    gpu_vendor: 'unknown',
+    gpu_name: '',
+    gpu_count: 0,
+    vram_gb: null,
+    total_vram_gb: null,
+    unified_memory: false,
+    is_blackwell: false,
+    compute_cap: null,
+    summary: `${cpuModel || arch} · ${ramGb} GB 内存`,
+  };
+}
+
+function analyzeModelAdaptation(repoId, files, hardware) {
+  if (!Array.isArray(files) || !files.length || !hardware) return null;
+  const hasStrata = files.some((f) => f.path.toLowerCase().endsWith('.strata'));
+  const hasBasalt = files.some((f) => f.path.toLowerCase().endsWith('.basalt'));
+  if (!hasStrata && !hasBasalt) return null;
+
+  const ramGb = Number(hardware.ram_gb || 16);
+
+  if (hasStrata) {
+    const isMtp = (p) => /(?:^|[-_.\/])(mtp|draft(?:er)?|dflash|dspark)(?:[-_.]|$)/i.test(p);
+    const isVision = (p) => /(?:^|[-_.\/])(vision|mmproj)(?:[-_.]|$)/i.test(p);
+    const isPle = (p) => /(?:^|[-_.\/])ple(?:[-_.]|$)/i.test(p);
+
+    const mtpFiles = files.filter((f) => isMtp(f.path));
+    const visionFiles = files.filter((f) => isVision(f.path));
+    const pleRaw = files.filter(
+      (f) => isPle(f.path) && !f.path.toLowerCase().endsWith('.strata')
+    );
+    const mainRaw = files.filter(
+      (f) =>
+        f.path.toLowerCase().endsWith('.strata') &&
+        !isMtp(f.path) &&
+        !isVision(f.path)
+    );
+
+    const mainOptions = mainRaw
+      .map((f) => {
+        const lower = f.path.toLowerCase();
+        const stem = path.posix.basename(f.path, '.strata');
+        if (lower.includes('compact')) {
+          return {
+            id: 'compact',
+            label: 'Compact 精简版',
+            desc: '适合 6–12 GB 显存或 16 GB+ Mac',
+            size: Number(f.size || 0),
+            files: [f.path],
+          };
+        }
+        if (lower.includes('balanced')) {
+          return {
+            id: 'balanced',
+            label: 'Balanced 均衡版',
+            desc: '适合 24 GB 显存或 32 GB Mac',
+            size: Number(f.size || 0),
+            files: [f.path],
+          };
+        }
+        if (lower.includes('ultra')) {
+          return {
+            id: 'ultra',
+            label: 'Ultra 高精度版',
+            desc: '适合 32 GB+ 显存或 48 GB+ Mac',
+            size: Number(f.size || 0),
+            files: [f.path],
+          };
+        }
+        return {
+          id: stem.toLowerCase(),
+          label: stem,
+          desc: 'Strata 主模型包',
+          size: Number(f.size || 0),
+          files: [f.path],
+        };
+      })
+      .sort((a, b) => a.size - b.size);
+
+    const pleOptions = pleRaw
+      .map((f) => {
+        const lower = f.path.toLowerCase();
+        const stem = path.posix.basename(f.path, path.posix.extname(f.path));
+        if (lower.includes('q8')) {
+          return {
+            id: 'q8',
+            label: 'PLE Q8_0 高精度',
+            desc: '建议 48–64 GB+ 系统内存',
+            size: Number(f.size || 0),
+            files: [f.path],
+          };
+        }
+        if (lower.includes('q4')) {
+          return {
+            id: 'q4',
+            label: 'PLE Q4 紧凑版',
+            desc: '适合 16–32 GB 系统内存',
+            size: Number(f.size || 0),
+            files: [f.path],
+          };
+        }
+        return {
+          id: stem.toLowerCase(),
+          label: stem,
+          desc: 'PLE 查表文件',
+          size: Number(f.size || 0),
+          files: [f.path],
+        };
+      })
+      .sort((a, b) => a.size - b.size);
+
+    const requiredSupportFiles = files
+      .filter((f) => {
+        const lower = f.path.toLowerCase();
+        const base = path.posix.basename(lower);
+        return (
+          lower.startsWith('tokenizer/') ||
+          [
+            'tokenizer.json',
+            'tokenizer_config.json',
+            'chat_template.jinja',
+            'generation_config.json',
+            'config.json',
+            'tiktoken.model',
+            'tokenizer.model',
+            'sha256sums.txt',
+          ].includes(base)
+        );
+      })
+      .map((f) => f.path);
+
+    const pickByIds = (opts, preferredIds) => {
+      for (const pid of preferredIds) {
+        const hit = opts.find((o) => o.id === pid);
+        if (hit) return hit;
+      }
+      return opts[0] || null;
+    };
+
+    let chosenMain = mainOptions[0] || null;
+    let chosenPle = pleOptions[0] || null;
+    let warning = null;
+    let reason = '';
+
+    if (mainOptions.length) {
+      if (hardware.is_apple_silicon) {
+        const preferredTier =
+          ramGb >= 48 ? ['ultra', 'balanced', 'compact'] : ramGb >= 32 ? ['balanced', 'compact'] : ['compact'];
+        chosenMain = pickByIds(mainOptions, preferredTier);
+        if (chosenMain && chosenMain.size / 1e9 > ramGb * 0.72) {
+          const fit = [...mainOptions].reverse().find((o) => o.size / 1e9 <= ramGb * 0.65);
+          if (fit) chosenMain = fit;
+        }
+        if (pleOptions.length) {
+          const q8Opt = pleOptions.find((o) => o.id === 'q8');
+          const packGb = chosenMain ? chosenMain.size / 1e9 : 0;
+          const q8Gb = q8Opt ? q8Opt.size / 1e9 : 0;
+          if (q8Opt && ramGb >= 64 && packGb + q8Gb <= ramGb * 0.85) {
+            chosenPle = q8Opt;
+          } else {
+            chosenPle = pickByIds(pleOptions, ['q4']);
+          }
+        }
+        if (ramGb < 16) {
+          warning = `当前设备统一内存为 ${ramGb} GB，低于 Strata 最低推荐内存（16 GB），运行可能内存不足。`;
+        }
+        reason = `检测到 ${hardware.summary}，已自动匹配 ${chosenMain.label}${
+          chosenPle ? ` + ${chosenPle.label}` : ''
+        } 及必需的分词器配置。`;
+      } else if (hardware.vram_gb && hardware.vram_gb > 0) {
+        const vramGb = Number(hardware.vram_gb);
+        const preferredTier =
+          vramGb >= 32 ? ['ultra', 'balanced', 'compact'] : vramGb >= 20 ? ['balanced', 'compact'] : ['compact'];
+        chosenMain = pickByIds(mainOptions, preferredTier);
+        if (chosenMain && chosenMain.size / 1e9 > vramGb * 0.96) {
+          const fit = [...mainOptions].reverse().find((o) => o.size / 1e9 <= vramGb * 0.92);
+          if (fit) chosenMain = fit;
+        }
+        if (pleOptions.length) {
+          chosenPle = ramGb >= 48 ? pickByIds(pleOptions, ['q8', 'q4']) : pickByIds(pleOptions, ['q4']);
+        }
+        reason = `检测到 ${hardware.summary}，按 ${vramGb} GB 显存匹配 ${chosenMain.label}${
+          chosenPle ? `，按 ${ramGb} GB 系统内存匹配 ${chosenPle.label}` : ''
+        }。`;
+      } else {
+        chosenMain = pickByIds(mainOptions, ['compact', 'balanced', 'ultra']);
+        chosenPle = pickByIds(pleOptions, ['q4']);
+        warning = '未检测到独立显卡显存信息，已按安全规格默认选择精简版；如设备有大显存 GPU，可手动切换更高档位。';
+        reason = `检测到 ${hardware.summary}，默认选择轻量组合，可按需手动调整。`;
+      }
+    }
+
+    const groups = [];
+    if (mainOptions.length) {
+      groups.push({
+        id: 'main',
+        title: '主模型档位（必选其一）',
+        mode: 'single',
+        recommendedId: chosenMain ? chosenMain.id : mainOptions[0].id,
+        options: mainOptions,
+      });
+    }
+    if (pleOptions.length) {
+      groups.push({
+        id: 'ple',
+        title: 'PLE 查表文件（必需 · 驻留内存）',
+        mode: 'single',
+        recommendedId: chosenPle ? chosenPle.id : pleOptions[0].id,
+        options: pleOptions,
+      });
+    }
+
+    const extraOptions = [];
+    if (mtpFiles.length) {
+      extraOptions.push({
+        id: 'mtp',
+        label: 'MTP 投机解码加速包',
+        desc: '推荐 · 提升单路生成速度',
+        size: mtpFiles.reduce((acc, f) => acc + Number(f.size || 0), 0),
+        files: mtpFiles.map((f) => f.path),
+      });
+    }
+    if (visionFiles.length) {
+      extraOptions.push({
+        id: 'vision',
+        label: 'Vision 多模态视觉组件',
+        desc: '可选 · 仅图片/视频理解时需要',
+        size: visionFiles.reduce((acc, f) => acc + Number(f.size || 0), 0),
+        files: visionFiles.map((f) => f.path),
+      });
+    }
+    if (extraOptions.length) {
+      groups.push({
+        id: 'extras',
+        title: '可选扩展组件',
+        mode: 'multi',
+        recommendedIds: mtpFiles.length ? ['mtp'] : [],
+        options: extraOptions,
+      });
+    }
+
+    const recommendedFiles = [...requiredSupportFiles];
+    if (chosenMain) recommendedFiles.push(...chosenMain.files);
+    if (chosenPle) recommendedFiles.push(...chosenPle.files);
+    if (mtpFiles.length) recommendedFiles.push(...mtpFiles.map((f) => f.path));
+
+    return {
+      family: 'strata',
+      compatible: true,
+      warning,
+      reason,
+      groups,
+      required_files: requiredSupportFiles,
+      recommended_files: [...new Set(recommendedFiles)],
+    };
+  }
+
+  // Basalt (.basalt)
+  const basaltOptions = files
+    .filter((f) => f.path.toLowerCase().endsWith('.basalt'))
+    .map((f) => {
+      const lower = f.path.toLowerCase();
+      const stem = path.posix.basename(f.path, '.basalt');
+      if (/ple[-_.]?q8|q8_0|fp8|f16/i.test(lower)) {
+        return {
+          id: 'q8',
+          label: 'NVFP4 + PLE Q8_0 高精度',
+          desc: '单文件自包含 · 建议 24 GB+ 显存且 64 GB+ 内存',
+          size: Number(f.size || 0),
+          files: [f.path],
+        };
+      }
+      return {
+        id: 'iq4',
+        label: stem.includes('NVFP4') ? 'NVFP4 (IQ4_NL PLE) 紧凑版' : stem,
+        desc: '单文件自包含 · 适合 16–32 GB Blackwell 显卡',
+        size: Number(f.size || 0),
+        files: [f.path],
+      };
+    })
+    .sort((a, b) => a.size - b.size);
+
+  const requiredSupportFiles = files
+    .filter((f) => path.posix.basename(f.path.toLowerCase()) === 'sha256sums.txt')
+    .map((f) => f.path);
+
+  let compatible = Boolean(hardware.is_blackwell);
+  let warning = null;
+  if (!compatible) {
+    if (hardware.is_apple_silicon) {
+      warning =
+        '当前设备为 Apple Silicon（非 NVIDIA Blackwell），Basalt 仅支持 NVIDIA Blackwell (sm_120) 显卡。本机运行建议改用 Strata 或 MLX 版本；若为其他 Blackwell 设备代下载可继续。';
+    } else if (hardware.gpu_vendor === 'nvidia') {
+      warning = `检测到 ${hardware.gpu_name}（非 Blackwell sm_120 架构），Basalt 需要 NVIDIA Blackwell 显卡。本机运行建议改用 Strata 或 GGUF 版本；若为代下载可继续。`;
+    } else {
+      warning =
+        '未检测到 NVIDIA Blackwell (sm_120) 显卡，Basalt 需要 Blackwell GPU 运行；若为其他设备代下载可继续。';
+    }
+  }
+
+  const q8Option = basaltOptions.find((o) => o.id === 'q8');
+  const chosenBasalt =
+    q8Option && ramGb >= 64 && (!hardware.vram_gb || hardware.vram_gb >= 24)
+      ? q8Option
+      : basaltOptions[0] || null;
+
+  const reason = compatible
+    ? `检测到 Blackwell 架构显卡 (${hardware.summary})，已推荐 ${chosenBasalt ? chosenBasalt.label : '默认版本'}。`
+    : `已默认选中体积更小的 ${chosenBasalt ? chosenBasalt.label : '紧凑版本'}（可手动切换版本）。`;
+
+  const groups = basaltOptions.length
+    ? [
+        {
+          id: 'main',
+          title: 'Basalt 打包版本（单文件自包含 · 必选其一）',
+          mode: 'single',
+          recommendedId: chosenBasalt ? chosenBasalt.id : basaltOptions[0].id,
+          options: basaltOptions,
+        },
+      ]
+    : [];
+
+  const recommendedFiles = [
+    ...requiredSupportFiles,
+    ...(chosenBasalt ? chosenBasalt.files : []),
+  ];
+
+  return {
+    family: 'basalt',
+    compatible,
+    warning,
+    reason,
+    groups,
+    required_files: requiredSupportFiles,
+    recommended_files: [...new Set(recommendedFiles)],
+  };
+}
+
+module.exports = {
+  DEFAULT_HF_ENDPOINT,
+  DEFAULT_HF_MIRROR,
+  DEFAULT_MODELSCOPE_BASE,
+  HttpRequestError,
+  ConfigStore,
+  parseHfInput,
+  extractCardVersions,
+  buildVariantPresets,
+  detectHardware,
+  analyzeModelAdaptation,
+  inspectHfModel,
+  checkModelscopeMirror,
+  fetchModelscopeFiles,
+  safeTargetPath,
+  sanitizeRepoDirname,
+  DownloadManager,
+};

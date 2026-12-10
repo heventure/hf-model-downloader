@@ -1,0 +1,739 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  ConfigStore,
+  DownloadManager,
+  analyzeModelAdaptation,
+  buildVariantPresets,
+  checkModelscopeMirror,
+  detectHardware,
+  extractCardVersions,
+  fetchModelscopeFiles,
+  inspectHfModel,
+  parseHfInput,
+  safeTargetPath,
+} = require('../src/core');
+
+function startMockServers() {
+  const state = {
+    cdnBase: '',
+    receivedAuthOnHf: [],
+    receivedAuthOnCdn: [],
+    rangeRequests: [],
+    inFlight: 0,
+    peakInFlight: 0,
+    weightsBlob: Buffer.from('0123456789ABCDEF'.repeat(4096)),
+    msBlob: Buffer.from('MODELSCOPE_DATA_'.repeat(200)),
+  };
+
+  const cdnSrv = http.createServer((req, res) => {
+    state.receivedAuthOnCdn.push(req.headers.authorization || null);
+    if (req.headers.authorization) {
+      res.writeHead(400);
+      res.end('Authorization header must be stripped on cross-host redirect');
+      return;
+    }
+    const parsedCdn = new URL(req.url, 'http://127.0.0.1');
+    const data = state.weightsBlob;
+    const rangeHdr = req.headers.range;
+
+    const sendResponse = () => {
+      if (rangeHdr && rangeHdr.startsWith('bytes=')) {
+        const [startStr, endStr] = rangeHdr.slice(6).split('-');
+        const start = Number(startStr);
+        const end = endStr ? Math.min(data.length - 1, Number(endStr)) : data.length - 1;
+        state.rangeRequests.push({ path: parsedCdn.pathname, start, end });
+        const chunk = data.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${data.length}`,
+          'Content-Length': String(chunk.length),
+        });
+        if (parsedCdn.pathname.startsWith('/lfs/slow') && chunk.length > 2048) {
+          let cursor = 0;
+          const timer = setInterval(() => {
+            if (res.destroyed) {
+              clearInterval(timer);
+              return;
+            }
+            const next = chunk.subarray(cursor, cursor + 2048);
+            cursor += next.length;
+            if (next.length) res.write(next);
+            if (cursor >= chunk.length) {
+              clearInterval(timer);
+              res.end();
+            }
+          }, 25);
+          res.on('close', () => clearInterval(timer));
+          return;
+        }
+        res.end(chunk);
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(data.length) });
+      res.end(data);
+    };
+
+    if (parsedCdn.pathname.startsWith('/lfs/delay/')) {
+      state.inFlight += 1;
+      if (state.inFlight > state.peakInFlight) state.peakInFlight = state.inFlight;
+      setTimeout(() => {
+        state.inFlight -= 1;
+        sendResponse();
+      }, 60);
+      return;
+    }
+
+    sendResponse();
+  });
+
+  const hubSrv = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const p = parsed.pathname;
+    state.receivedAuthOnHf.push(req.headers.authorization || null);
+
+    const sendJson = (code, obj) => {
+      const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+      res.writeHead(code, {
+        'Content-Type': 'application/json',
+        'Content-Length': String(buf.length),
+      });
+      res.end(buf);
+    };
+
+    if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B') {
+      sendJson(200, {
+        id: 'Qwen/Qwen2.5-7B',
+        author: 'Qwen',
+        downloads: 12345,
+        likes: 678,
+        pipeline_tag: 'text-generation',
+        gated: true,
+        private: false,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B/refs') {
+      sendJson(200, {
+        branches: [{ name: 'main' }],
+        tags: [{ name: 'v1.0' }],
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B/tree/main') {
+      sendJson(200, [
+        { type: 'file', path: 'config.json', size: 21 },
+        {
+          type: 'file',
+          path: 'model-Q4_K_M.gguf',
+          lfs: { size: state.weightsBlob.length },
+        },
+        { type: 'directory', path: 'tokenizer' },
+      ]);
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B/tree/main/tokenizer') {
+      sendJson(200, [{ type: 'file', path: 'tokenizer/vocab.txt', size: 11 }]);
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/raw/main/README.md') {
+      const md = Buffer.from(
+        '---\nlicense: apache-2.0\n---\n# Qwen2.5-7B\n' +
+          'See [Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) and ' +
+          'https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF and ' +
+          'https://huggingface.co/datasets/foo/bar.\n',
+        'utf8'
+      );
+      res.writeHead(200, { 'Content-Length': String(md.length) });
+      res.end(md);
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/config.json') {
+      const buf = Buffer.from('{"model_type":"qwen"}');
+      res.writeHead(200, { 'Content-Length': String(buf.length) });
+      res.end(buf);
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/tokenizer/vocab.txt') {
+      const buf = Buffer.from('hello\nworld');
+      res.writeHead(200, { 'Content-Length': String(buf.length) });
+      res.end(buf);
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/model-Q4_K_M.gguf') {
+      res.writeHead(302, { Location: `${state.cdnBase}/lfs/model.gguf` });
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && p.startsWith('/Qwen/Parallel/resolve/main/')) {
+      const fname = p.split('/').pop();
+      if (fname === 'slow.bin') {
+        res.writeHead(302, { Location: `${state.cdnBase}/lfs/slow/slow.bin` });
+      } else {
+        res.writeHead(302, { Location: `${state.cdnBase}/lfs/delay/${fname}` });
+      }
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/v1/models/Qwen/Qwen2.5-7B') {
+      sendJson(200, { Code: 200, Data: { DefaultBranch: 'master' } });
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/v1/models/LLM-Research/OnlyCandidate') {
+      sendJson(200, { Code: 200, Data: { DefaultBranch: 'master' } });
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/v1/models/Qwen/Qwen2.5-7B/repo/files') {
+      sendJson(200, {
+        Code: 200,
+        Data: {
+          Files: [
+            { Path: 'README.md', Type: 'blob', Size: 10 },
+            { Path: 'weights.bin', Type: 'blob', Size: state.msBlob.length },
+            { Path: 'sub', Type: 'tree', Size: 0 },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/api/v1/models/Qwen/Qwen2.5-7B/repo') {
+      const fp = parsed.searchParams.get('FilePath') || '';
+      const buf = fp === 'README.md' ? Buffer.from('ms-readme!') : state.msBlob;
+      res.writeHead(200, { 'Content-Length': String(buf.length) });
+      res.end(buf);
+      return;
+    }
+
+    if (req.method === 'PUT' && p === '/api/v1/dolphin/models') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (body.Name === 'SearchOnly') {
+          sendJson(200, {
+            Code: 200,
+            Data: { Model: { Models: [{ Path: 'mirror_org', Name: 'SearchOnly' }] } },
+          });
+          return;
+        }
+        sendJson(200, { Code: 200, Data: { Model: { Models: [] } } });
+      });
+      return;
+    }
+
+    sendJson(404, { error: 'not found' });
+  });
+
+  return new Promise((resolve) => {
+    cdnSrv.listen(0, '127.0.0.1', () => {
+      state.cdnBase = `http://127.0.0.1:${cdnSrv.address().port}`;
+      hubSrv.listen(0, '127.0.0.1', () => {
+        const hubBase = `http://127.0.0.1:${hubSrv.address().port}`;
+        resolve({ state, hubBase, cdnSrv, hubSrv });
+      });
+    });
+  });
+}
+
+test('parseHfInput parses URLs, revisions, and rejects invalid repos', () => {
+  assert.deepEqual(
+    parseHfInput('https://huggingface.co/Qwen/Qwen2.5-7B-Instruct'),
+    { repoId: 'Qwen/Qwen2.5-7B-Instruct', revision: null }
+  );
+  assert.deepEqual(
+    parseHfInput('https://hf-mirror.com/Qwen/Qwen2.5-7B/tree/fp16?foo=1'),
+    { repoId: 'Qwen/Qwen2.5-7B', revision: 'fp16' }
+  );
+  assert.deepEqual(
+    parseHfInput('https://huggingface.co/bert-base-uncased/blob/v1.0/config.json'),
+    { repoId: 'bert-base-uncased', revision: 'v1.0' }
+  );
+  assert.deepEqual(parseHfInput('gpt2'), { repoId: 'gpt2', revision: null });
+  assert.throws(() => parseHfInput('https://huggingface.co/datasets/squad'));
+  assert.throws(() => parseHfInput(''));
+});
+
+test('extractCardVersions and buildVariantPresets', () => {
+  const md =
+    '[Base Model](https://huggingface.co/org/model-base) ' +
+    '[Self](https://huggingface.co/org/model-chat) ' +
+    '[DS](https://huggingface.co/datasets/org/ds) ' +
+    'https://huggingface.co/org/model-base';
+  assert.deepEqual(extractCardVersions(md, 'org/model-chat'), [
+    { repo_id: 'org/model-base', label: 'Base Model' },
+  ]);
+
+  const mdVariants =
+    '[`nokeepai/Qwen4-35B-A3B-Unbound-FP8`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-FP8) ' +
+    '[`4bit`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit) ' +
+    '[Base Model](https://huggingface.co/org/model-base)';
+  assert.deepEqual(
+    extractCardVersions(mdVariants, 'nokeepai/Qwen4-35B-A3B-Unbound'),
+    [
+      { repo_id: 'nokeepai/Qwen4-35B-A3B-Unbound-FP8', label: 'FP8' },
+      { repo_id: 'nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit', label: 'MLX-4bit' },
+      { repo_id: 'org/model-base', label: 'Base Model' },
+    ]
+  );
+
+  assert.deepEqual(
+    extractCardVersions(
+      '[`4bit`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit)',
+      'nokeepai/Qwen4-35B-A3B-Unbound-Strata'
+    ),
+    [{ repo_id: 'nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit', label: 'MLX-4bit' }]
+  );
+
+  const files = [
+    { path: 'config.json', size: 100 },
+    { path: 'm-Q4_K_M-00001-of-00002.gguf', size: 1000 },
+    { path: 'm-Q4_K_M-00002-of-00002.gguf', size: 1000 },
+    { path: 'm-Q8_0.gguf', size: 4000 },
+  ];
+  const presets = buildVariantPresets(files);
+  assert.deepEqual(
+    presets.map((p) => p.name),
+    ['GGUF Q4_K_M', 'GGUF Q8_0']
+  );
+  assert.equal(presets[0].size, 2100);
+});
+
+test('safeTargetPath blocks traversal and absolute paths', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-safe-'));
+  try {
+    const base = path.join(tmp, 'model');
+    fs.mkdirSync(base);
+    const ok = safeTargetPath(base, 'sub/file.bin');
+    assert.ok(ok.startsWith(path.resolve(base) + path.sep));
+    for (const bad of ['../evil', '/etc/passwd', 'C:\\win\\bad', '..', '']) {
+      assert.throws(() => safeTargetPath(base, bad));
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ConfigStore masks token and preserves/clears properly', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-cfg-'));
+  try {
+    const store = new ConfigStore(path.join(tmp, 'config.json'), path.join(tmp, 'dl'));
+    const pub1 = store.update({ hf_token: 'hf_secret_123456', use_hf_mirror: true });
+    assert.equal(pub1.has_token, true);
+    assert.equal(pub1.token_preview, 'hf_****3456');
+    assert.equal(pub1.hf_token, undefined);
+
+    const pub2 = store.update({ use_hf_mirror: false });
+    assert.equal(pub2.has_token, true);
+    assert.equal(store.getInternal().hf_token, 'hf_secret_123456');
+
+    const pub3 = store.update({ clear_token: true });
+    assert.equal(pub3.has_token, false);
+
+    const pub4 = store.update({ max_concurrent_files: 99, threads_per_file: 0 });
+    assert.equal(pub4.max_concurrent_files, 8);
+    assert.equal(pub4.threads_per_file, 1);
+
+    const pub5 = store.update({ max_concurrent_files: 4, threads_per_file: 6 });
+    assert.equal(pub5.max_concurrent_files, 4);
+    assert.equal(pub5.threads_per_file, 6);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('inspect, cross-host redirect auth strip, ModelScope, and resumable download', async () => {
+  const { state, hubBase, cdnSrv, hubSrv } = await startMockServers();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-dl-'));
+  try {
+    const info = await inspectHfModel({
+      repoId: 'Qwen/Qwen2.5-7B',
+      endpoint: hubBase,
+      token: 'hf_test_token',
+    });
+    assert.equal(info.repo_id, 'Qwen/Qwen2.5-7B');
+    assert.ok(state.receivedAuthOnHf.includes('Bearer hf_test_token'));
+    assert.deepEqual(
+      info.files.map((f) => f.path),
+      ['config.json', 'model-Q4_K_M.gguf', 'tokenizer/vocab.txt']
+    );
+    assert.equal(info.card_versions.length, 2);
+    assert.ok(info.card_excerpt.startsWith('# Qwen2.5-7B'));
+
+    const msExact = await checkModelscopeMirror('Qwen/Qwen2.5-7B', hubBase);
+    assert.equal(msExact.found, true);
+    assert.equal(msExact.match_type, 'exact');
+
+    const msCand = await checkModelscopeMirror('OtherOrg/OnlyCandidate', hubBase);
+    assert.equal(msCand.found, true);
+    assert.equal(msCand.repo_id, 'LLM-Research/OnlyCandidate');
+
+    const msSearch = await checkModelscopeMirror('Someone/SearchOnly', hubBase);
+    assert.equal(msSearch.found, true);
+    assert.equal(msSearch.repo_id, 'mirror_org/SearchOnly');
+
+    const msNone = await checkModelscopeMirror('Nobody/Missing', hubBase);
+    assert.equal(msNone.found, false);
+
+    const msFiles = await fetchModelscopeFiles('Qwen/Qwen2.5-7B', null, hubBase);
+    assert.equal(msFiles.files.length, 2);
+
+    // Pre-seed .part to test Range resume + cross-host auth stripping
+    const mgr = new DownloadManager();
+    const targetRoot = path.join(tmp, 'Qwen--Qwen2.5-7B');
+    fs.mkdirSync(targetRoot, { recursive: true });
+    const partPath = path.join(targetRoot, 'model-Q4_K_M.gguf.part');
+    fs.writeFileSync(partPath, state.weightsBlob.subarray(0, 10000));
+
+    const task = mgr.startDownload({
+      repoId: 'Qwen/Qwen2.5-7B',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: info.files,
+      downloadDir: tmp,
+      token: 'hf_test_token',
+    });
+
+    const waitTask = async (id) => {
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const cur = mgr.listTasks().find((t) => t.id === id);
+        if (cur && ['completed', 'error', 'cancelled'].includes(cur.status)) {
+          return cur;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error('Download timed out');
+    };
+
+    const done = await waitTask(task.id);
+    assert.equal(done.status, 'completed', done.error);
+    assert.deepEqual(
+      fs.readFileSync(path.join(targetRoot, 'model-Q4_K_M.gguf')),
+      state.weightsBlob
+    );
+    assert.equal(fs.existsSync(partPath), false);
+    assert.ok(state.receivedAuthOnCdn.every((h) => h === null));
+
+    const msTask = mgr.startDownload({
+      repoId: 'Qwen/Qwen2.5-7B',
+      source: 'modelscope',
+      endpoint: hubBase,
+      revision: 'master',
+      files: msFiles.files,
+      downloadDir: path.join(tmp, 'ms'),
+    });
+    const doneMs = await waitTask(msTask.id);
+    assert.equal(doneMs.status, 'completed', doneMs.error);
+    assert.deepEqual(
+      fs.readFileSync(path.join(tmp, 'ms', 'Qwen--Qwen2.5-7B', 'weights.bin')),
+      state.msBlob
+    );
+  } finally {
+    cdnSrv.close();
+    hubSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Strata and Basalt hardware-aware adaptation', async () => {
+  const strataFiles = [
+    { path: '.gitattributes', size: 2057 },
+    { path: 'README.md', size: 24441 },
+    { path: 'SHA256SUMS.txt', size: 687 },
+    { path: 'Qwen4-35B-A3B-PLE-Q4.gguf', size: 11520226288 },
+    { path: 'Qwen4-35B-A3B-PLE-Q8_0.gguf', size: 21760423792 },
+    { path: 'Qwen4-35B-A3B-Unbound-Compact.strata', size: 11489329152 },
+    { path: 'Qwen4-35B-A3B-Unbound-Balanced.strata', size: 22636199936 },
+    { path: 'Qwen4-35B-A3B-Unbound-Ultra.strata', size: 28078309376 },
+    { path: 'Qwen4-35B-A3B-Unbound-MTP.strata', size: 375226368 },
+    { path: 'Qwen4-35B-A3B-Vision.strata', size: 893190144 },
+    { path: 'tokenizer/tokenizer.json', size: 13305274 },
+    { path: 'tokenizer/tokenizer_config.json', size: 8645 },
+  ];
+  const basaltFiles = [
+    { path: 'README.md', size: 23912 },
+    { path: 'SHA256SUMS.txt', size: 211 },
+    { path: 'Qwen4-35B-A3B-Unbound-NVFP4.basalt', size: 36852687089 },
+    { path: 'Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt', size: 47093080271 },
+  ];
+
+  // Strata repos must not show generic GGUF presets
+  assert.deepEqual(buildVariantPresets(strataFiles), []);
+  assert.deepEqual(buildVariantPresets(basaltFiles), []);
+
+  const mac16 = {
+    is_apple_silicon: true,
+    unified_memory: true,
+    ram_gb: 16,
+    vram_gb: 16,
+    is_blackwell: false,
+    gpu_vendor: 'apple',
+    summary: 'Apple M2 · 16 GB 统一内存',
+  };
+  const s16 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Strata', strataFiles, mac16);
+  assert.equal(s16.family, 'strata');
+  assert.equal(s16.compatible, true);
+  assert.equal(s16.groups.find((g) => g.id === 'main').recommendedId, 'compact');
+  assert.equal(s16.groups.find((g) => g.id === 'ple').recommendedId, 'q4');
+  assert.ok(s16.recommended_files.includes('Qwen4-35B-A3B-Unbound-Compact.strata'));
+  assert.ok(s16.recommended_files.includes('Qwen4-35B-A3B-PLE-Q4.gguf'));
+  assert.ok(s16.recommended_files.includes('Qwen4-35B-A3B-Unbound-MTP.strata'));
+  assert.ok(s16.recommended_files.includes('tokenizer/tokenizer.json'));
+  assert.ok(!s16.recommended_files.includes('Qwen4-35B-A3B-Vision.strata'));
+
+  const mac32 = { ...mac16, ram_gb: 32, vram_gb: 32, summary: 'Apple M3 Pro · 32 GB 统一内存' };
+  const s32 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Strata', strataFiles, mac32);
+  assert.equal(s32.groups.find((g) => g.id === 'main').recommendedId, 'balanced');
+  assert.equal(s32.groups.find((g) => g.id === 'ple').recommendedId, 'q4');
+
+  // 48 GB Mac should pick Ultra + PLE-Q4 (~39.6 GB), NOT PLE-Q8_0 (~49.8 GB OOM!)
+  const mac48 = { ...mac16, ram_gb: 48, vram_gb: 48, summary: 'Apple M4 Pro · 48 GB 统一内存' };
+  const s48 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Strata', strataFiles, mac48);
+  assert.equal(s48.groups.find((g) => g.id === 'main').recommendedId, 'ultra');
+  assert.equal(s48.groups.find((g) => g.id === 'ple').recommendedId, 'q4');
+
+  const mac64 = { ...mac16, ram_gb: 64, vram_gb: 64, summary: 'Apple M4 Max · 64 GB 统一内存' };
+  const s64 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Strata', strataFiles, mac64);
+  assert.equal(s64.groups.find((g) => g.id === 'main').recommendedId, 'ultra');
+  assert.equal(s64.groups.find((g) => g.id === 'ple').recommendedId, 'q8');
+
+  const win4090 = {
+    is_apple_silicon: false,
+    unified_memory: false,
+    ram_gb: 32,
+    vram_gb: 24,
+    is_blackwell: false,
+    gpu_vendor: 'nvidia',
+    gpu_name: 'NVIDIA GeForce RTX 4090',
+    summary: 'NVIDIA GeForce RTX 4090 (24 GB VRAM) · 32 GB 内存',
+  };
+  const s4090 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Strata', strataFiles, win4090);
+  assert.equal(s4090.groups.find((g) => g.id === 'main').recommendedId, 'balanced');
+  assert.equal(s4090.groups.find((g) => g.id === 'ple').recommendedId, 'q4');
+
+  const win5090 = {
+    ...win4090,
+    ram_gb: 64,
+    vram_gb: 32,
+    is_blackwell: true,
+    gpu_name: 'NVIDIA GeForce RTX 5090',
+    summary: 'NVIDIA GeForce RTX 5090 (32 GB VRAM) · 64 GB 内存',
+  };
+  const s5090 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Strata', strataFiles, win5090);
+  assert.equal(s5090.groups.find((g) => g.id === 'main').recommendedId, 'ultra');
+  assert.equal(s5090.groups.find((g) => g.id === 'ple').recommendedId, 'q8');
+
+  // Basalt checks
+  const b5090 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Basalt', basaltFiles, win5090);
+  assert.equal(b5090.family, 'basalt');
+  assert.equal(b5090.compatible, true);
+  assert.equal(b5090.warning, null);
+  assert.equal(b5090.groups[0].recommendedId, 'q8');
+
+  const win5070Ti = {
+    ...win4090,
+    ram_gb: 32,
+    vram_gb: 16,
+    is_blackwell: true,
+    gpu_name: 'NVIDIA GeForce RTX 5070 Ti',
+    summary: 'NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · 32 GB 内存',
+  };
+  const b5070 = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Basalt', basaltFiles, win5070Ti);
+  assert.equal(b5070.compatible, true);
+  assert.equal(b5070.groups[0].recommendedId, 'iq4');
+
+  const bMac = analyzeModelAdaptation('nokeepai/Qwen4-35B-A3B-Unbound-Basalt', basaltFiles, mac48);
+  assert.equal(bMac.compatible, false);
+  assert.ok(bMac.warning.includes('Blackwell'));
+  assert.equal(bMac.groups[0].recommendedId, 'iq4');
+
+  const hw = await detectHardware();
+  assert.ok(hw.ram_gb > 0);
+  assert.ok(typeof hw.summary === 'string' && hw.summary.length > 0);
+});
+
+test('multi-threaded chunked download, parallel files, and pause/resume', async () => {
+  const { state, hubBase, cdnSrv, hubSrv } = await startMockServers();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-mp-'));
+  try {
+    const mgr = new DownloadManager({ multipartMinBytes: 4096 });
+    const size = state.weightsBlob.length;
+
+    const waitStatus = async (id, targets) => {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const cur = mgr.listTasks().find((t) => t.id === id);
+        if (cur && targets.includes(cur.status)) return cur;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${targets.join('/')}`);
+    };
+
+    // 1) Multi-threaded single-file download + cross-host auth stripping
+    const t1 = mgr.startDownload({
+      repoId: 'Qwen/Qwen2.5-7B',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'model-Q4_K_M.gguf', size }],
+      downloadDir: path.join(tmp, 'single-mp'),
+      token: 'hf_secret',
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    const d1 = await waitStatus(t1.id, ['completed', 'error']);
+    assert.equal(d1.status, 'completed', d1.error);
+    const out1 = path.join(tmp, 'single-mp', 'Qwen--Qwen2.5-7B', 'model-Q4_K_M.gguf');
+    assert.deepEqual(fs.readFileSync(out1), state.weightsBlob);
+    assert.equal(fs.existsSync(`${out1}.part`), false);
+    assert.equal(fs.existsSync(`${out1}.part.meta.json`), false);
+    const boundedRanges = state.rangeRequests.filter(
+      (r) => r.path === '/lfs/model.gguf' && !(r.start === 0 && r.end === 0)
+    );
+    assert.ok(boundedRanges.length >= 4, `Expected >=4 chunk ranges, got ${boundedRanges.length}`);
+    assert.ok(state.receivedAuthOnCdn.every((h) => h === null));
+
+    // 2) Multi-file parallel download (3 concurrent workers on 4 delayed files)
+    state.peakInFlight = 0;
+    const parallelFiles = [
+      { path: 'f1.bin', size },
+      { path: 'f2.bin', size },
+      { path: 'f3.bin', size },
+      { path: 'f4.bin', size },
+    ];
+    const t2 = mgr.startDownload({
+      repoId: 'Qwen/Parallel',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: parallelFiles,
+      downloadDir: path.join(tmp, 'par'),
+      maxConcurrentFiles: 3,
+      threadsPerFile: 2,
+    });
+    const d2 = await waitStatus(t2.id, ['completed', 'error']);
+    assert.equal(d2.status, 'completed', d2.error);
+    assert.ok(state.peakInFlight >= 2, `Expected peakInFlight >= 2, got ${state.peakInFlight}`);
+    for (const f of parallelFiles) {
+      assert.deepEqual(
+        fs.readFileSync(path.join(tmp, 'par', 'Qwen--Parallel', f.path)),
+        state.weightsBlob
+      );
+    }
+
+    // 3) Multi-threaded pause & resume with .part.meta.json
+    const t3 = mgr.startDownload({
+      repoId: 'Qwen/Parallel',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'slow.bin', size }],
+      downloadDir: path.join(tmp, 'pause-mp'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    mgr.pause(t3.id);
+    const p3 = await waitStatus(t3.id, ['paused', 'completed', 'error']);
+    assert.equal(p3.status, 'paused', p3.error);
+    const slowOut = path.join(tmp, 'pause-mp', 'Qwen--Parallel', 'slow.bin');
+    assert.ok(fs.existsSync(`${slowOut}.part`));
+    assert.ok(fs.existsSync(`${slowOut}.part.meta.json`));
+
+    mgr.resume(t3.id);
+    const d3 = await waitStatus(t3.id, ['completed', 'error']);
+    assert.equal(d3.status, 'completed', d3.error);
+    assert.deepEqual(fs.readFileSync(slowOut), state.weightsBlob);
+    assert.equal(fs.existsSync(`${slowOut}.part`), false);
+    assert.equal(fs.existsSync(`${slowOut}.part.meta.json`), false);
+  } finally {
+    cdnSrv.close();
+    hubSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('task history persists across app restart and resumes safely without leaking token', async () => {
+  const { state, hubBase, cdnSrv, hubSrv } = await startMockServers();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-persist-'));
+  const storePath = path.join(tmp, 'tasks.json');
+  try {
+    const size = state.weightsBlob.length;
+    const mgr1 = new DownloadManager({ storePath, multipartMinBytes: 4096 });
+    const t1 = mgr1.startDownload({
+      repoId: 'Qwen/Parallel',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'slow.bin', size }],
+      downloadDir: path.join(tmp, 'dl'),
+      token: 'hf_super_secret_token',
+      maxConcurrentFiles: 2,
+      threadsPerFile: 4,
+    });
+
+    await new Promise((r) => setTimeout(r, 90));
+    mgr1.shutdown();
+    // Wait briefly for aborted chunk handles to close before restarting
+    await new Promise((r) => setTimeout(r, 60));
+
+    const savedText = fs.readFileSync(storePath, 'utf8');
+    assert.equal(savedText.includes('hf_super_secret_token'), false);
+
+    // Simulate brand-new app launch loading tasks.json
+    const mgr2 = new DownloadManager({ storePath, multipartMinBytes: 4096 });
+    const loaded = mgr2.listTasks();
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].id, t1.id);
+    assert.equal(loaded[0].status, 'paused');
+    assert.ok(loaded[0].downloaded_bytes > 0);
+
+    mgr2.resume(t1.id, { token: 'hf_super_secret_token' });
+    const deadline = Date.now() + 15000;
+    let done = null;
+    while (Date.now() < deadline) {
+      const cur = mgr2.listTasks().find((t) => t.id === t1.id);
+      if (cur && ['completed', 'error'].includes(cur.status)) {
+        done = cur;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(done);
+    assert.equal(done.status, 'completed', done.error);
+    const outFile = path.join(tmp, 'dl', 'Qwen--Parallel', 'slow.bin');
+    assert.deepEqual(fs.readFileSync(outFile), state.weightsBlob);
+
+    const savedAfter = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+    assert.equal(savedAfter[0].status, 'completed');
+
+    // Removing history entry leaves downloaded model intact
+    mgr2.remove(t1.id);
+    assert.equal(mgr2.listTasks().length, 0);
+    assert.equal(JSON.parse(fs.readFileSync(storePath, 'utf8')).length, 0);
+    assert.equal(fs.existsSync(outFile), true);
+  } finally {
+    cdnSrv.close();
+    hubSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
