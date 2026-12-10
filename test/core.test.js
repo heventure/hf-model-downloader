@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -13,6 +14,7 @@ const {
   analyzeModelAdaptation,
   buildVariantPresets,
   checkModelscopeMirror,
+  computeFileSha256,
   detectHardware,
   extractCardVersions,
   fetchModelscopeFiles,
@@ -22,6 +24,8 @@ const {
 } = require('../src/core');
 
 function startMockServers() {
+  const weightsBlob = Buffer.from('0123456789ABCDEF'.repeat(4096));
+  const msBlob = Buffer.from('MODELSCOPE_DATA_'.repeat(200));
   const state = {
     cdnBase: '',
     receivedAuthOnHf: [],
@@ -29,8 +33,12 @@ function startMockServers() {
     rangeRequests: [],
     inFlight: 0,
     peakInFlight: 0,
-    weightsBlob: Buffer.from('0123456789ABCDEF'.repeat(4096)),
-    msBlob: Buffer.from('MODELSCOPE_DATA_'.repeat(200)),
+    flakyDropped: false,
+    singleTruncated: false,
+    weightsBlob,
+    weightsSha256: crypto.createHash('sha256').update(weightsBlob).digest('hex'),
+    msBlob,
+    msSha256: crypto.createHash('sha256').update(msBlob).digest('hex'),
   };
 
   const cdnSrv = http.createServer((req, res) => {
@@ -45,16 +53,44 @@ function startMockServers() {
     const rangeHdr = req.headers.range;
 
     const sendResponse = () => {
+      if (parsedCdn.pathname === '/lfs/truncated-single') {
+        if (!state.singleTruncated && !rangeHdr) {
+          state.singleTruncated = true;
+          res.writeHead(200, { 'Content-Length': String(data.length) });
+          res.write(data.subarray(0, 16384));
+          setTimeout(() => res.socket.destroy(), 15);
+          return;
+        }
+      }
+
       if (rangeHdr && rangeHdr.startsWith('bytes=')) {
         const [startStr, endStr] = rangeHdr.slice(6).split('-');
         const start = Number(startStr);
         const end = endStr ? Math.min(data.length - 1, Number(endStr)) : data.length - 1;
         state.rangeRequests.push({ path: parsedCdn.pathname, start, end });
         const chunk = data.subarray(start, end + 1);
+
+        if (parsedCdn.pathname === '/lfs/bad-range' && start > 0) {
+          res.writeHead(206, {
+            'Content-Range': `bytes 0-${end}/${data.length}`,
+            'Content-Length': String(chunk.length),
+          });
+          res.end(chunk);
+          return;
+        }
+
         res.writeHead(206, {
           'Content-Range': `bytes ${start}-${end}/${data.length}`,
           'Content-Length': String(chunk.length),
         });
+
+        if (parsedCdn.pathname === '/lfs/flaky-chunk' && start > 0 && !state.flakyDropped) {
+          state.flakyDropped = true;
+          res.write(chunk.subarray(0, Math.min(2048, chunk.length)));
+          setTimeout(() => res.socket.destroy(), 15);
+          return;
+        }
+
         if (parsedCdn.pathname.startsWith('/lfs/slow') && chunk.length > 2048) {
           let cursor = 0;
           const timer = setInterval(() => {
@@ -134,7 +170,7 @@ function startMockServers() {
         {
           type: 'file',
           path: 'model-Q4_K_M.gguf',
-          lfs: { size: state.weightsBlob.length },
+          lfs: { size: state.weightsBlob.length, oid: state.weightsSha256 },
         },
         { type: 'directory', path: 'tokenizer' },
       ]);
@@ -190,6 +226,13 @@ function startMockServers() {
       return;
     }
 
+    if (req.method === 'GET' && p.startsWith('/Qwen/Edge/resolve/main/')) {
+      const fname = p.split('/').pop();
+      res.writeHead(302, { Location: `${state.cdnBase}/lfs/${fname}` });
+      res.end();
+      return;
+    }
+
     if (req.method === 'GET' && p === '/api/v1/models/Qwen/Qwen2.5-7B') {
       sendJson(200, { Code: 200, Data: { DefaultBranch: 'master' } });
       return;
@@ -206,7 +249,7 @@ function startMockServers() {
         Data: {
           Files: [
             { Path: 'README.md', Type: 'blob', Size: 10 },
-            { Path: 'weights.bin', Type: 'blob', Size: state.msBlob.length },
+            { Path: 'weights.bin', Type: 'blob', Size: state.msBlob.length, Sha256: state.msSha256 },
             { Path: 'sub', Type: 'tree', Size: 0 },
           ],
         },
@@ -374,6 +417,7 @@ test('inspect, cross-host redirect auth strip, ModelScope, and resumable downloa
       info.files.map((f) => f.path),
       ['config.json', 'model-Q4_K_M.gguf', 'tokenizer/vocab.txt']
     );
+    assert.equal(info.files[1].sha256, state.weightsSha256);
     assert.equal(info.card_versions.length, 2);
     assert.ok(info.card_excerpt.startsWith('# Qwen2.5-7B'));
 
@@ -394,6 +438,7 @@ test('inspect, cross-host redirect auth strip, ModelScope, and resumable downloa
 
     const msFiles = await fetchModelscopeFiles('Qwen/Qwen2.5-7B', null, hubBase);
     assert.equal(msFiles.files.length, 2);
+    assert.equal(msFiles.files[1].sha256, state.msSha256);
 
     // Pre-seed .part to test Range resume + cross-host auth stripping
     const mgr = new DownloadManager();
@@ -640,7 +685,7 @@ test('multi-threaded chunked download, parallel files, and pause/resume', async 
       );
     }
 
-    // 3) Multi-threaded pause & resume with .part.meta.json
+    // 3) Multi-threaded pause & resume with .mpart / .mpart.json
     const t3 = mgr.startDownload({
       repoId: 'Qwen/Parallel',
       source: 'huggingface',
@@ -656,15 +701,15 @@ test('multi-threaded chunked download, parallel files, and pause/resume', async 
     const p3 = await waitStatus(t3.id, ['paused', 'completed', 'error']);
     assert.equal(p3.status, 'paused', p3.error);
     const slowOut = path.join(tmp, 'pause-mp', 'Qwen--Parallel', 'slow.bin');
-    assert.ok(fs.existsSync(`${slowOut}.part`));
-    assert.ok(fs.existsSync(`${slowOut}.part.meta.json`));
+    assert.ok(fs.existsSync(`${slowOut}.mpart`));
+    assert.ok(fs.existsSync(`${slowOut}.mpart.json`));
 
     mgr.resume(t3.id);
     const d3 = await waitStatus(t3.id, ['completed', 'error']);
     assert.equal(d3.status, 'completed', d3.error);
     assert.deepEqual(fs.readFileSync(slowOut), state.weightsBlob);
-    assert.equal(fs.existsSync(`${slowOut}.part`), false);
-    assert.equal(fs.existsSync(`${slowOut}.part.meta.json`), false);
+    assert.equal(fs.existsSync(`${slowOut}.mpart`), false);
+    assert.equal(fs.existsSync(`${slowOut}.mpart.json`), false);
   } finally {
     cdnSrv.close();
     hubSrv.close();
@@ -731,6 +776,119 @@ test('task history persists across app restart and resumes safely without leakin
     assert.equal(mgr2.listTasks().length, 0);
     assert.equal(JSON.parse(fs.readFileSync(storePath, 'utf8')).length, 0);
     assert.equal(fs.existsSync(outFile), true);
+  } finally {
+    cdnSrv.close();
+    hubSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('integrity protection: mid-chunk retry, bad Content-Range, truncated single stream, and SHA-256 verification', async () => {
+  const { state, hubBase, cdnSrv, hubSrv } = await startMockServers();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-sha-'));
+  try {
+    const mgr = new DownloadManager({ multipartMinBytes: 4096 });
+    const size = state.weightsBlob.length;
+
+    const waitStatus = async (id, targets) => {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const cur = mgr.listTasks().find((t) => t.id === id);
+        if (cur && targets.includes(cur.status)) return cur;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${targets.join('/')}`);
+    };
+
+    // 1) Mid-chunk TCP drop recovers cleanly and matches SHA-256
+    const tFlaky = mgr.startDownload({
+      repoId: 'Qwen/Edge',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'flaky-chunk', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'flaky'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    const dFlaky = await waitStatus(tFlaky.id, ['completed', 'error']);
+    assert.equal(dFlaky.status, 'completed', dFlaky.error);
+    assert.equal(state.flakyDropped, true);
+    const flakyOut = path.join(tmp, 'flaky', 'Qwen--Edge', 'flaky-chunk');
+    assert.equal(await computeFileSha256(flakyOut), state.weightsSha256);
+
+    // 2) Bad Content-Range fails fast rather than writing to wrong offset
+    const tBadRange = mgr.startDownload({
+      repoId: 'Qwen/Edge',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'bad-range', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'bad-range'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    const dBadRange = await waitStatus(tBadRange.id, ['completed', 'error']);
+    assert.equal(dBadRange.status, 'error');
+    assert.ok(dBadRange.error.includes('Content-Range'));
+    assert.equal(fs.existsSync(path.join(tmp, 'bad-range', 'Qwen--Edge', 'bad-range')), false);
+
+    // 3) Truncated single-stream HTTP response resumes automatically and matches SHA-256
+    const tTrunc = mgr.startDownload({
+      repoId: 'Qwen/Edge',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'truncated-single', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'trunc'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 1,
+    });
+    const dTrunc = await waitStatus(tTrunc.id, ['completed', 'error']);
+    assert.equal(dTrunc.status, 'completed', dTrunc.error);
+    assert.equal(state.singleTruncated, true);
+    assert.equal(
+      await computeFileSha256(path.join(tmp, 'trunc', 'Qwen--Edge', 'truncated-single')),
+      state.weightsSha256
+    );
+
+    // 4) SHA-256 mismatch rejects corrupt file & removes temp artifacts
+    const badHash = '0'.repeat(64);
+    const tMismatch = mgr.startDownload({
+      repoId: 'Qwen/Edge',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'model.gguf', size, sha256: badHash }],
+      downloadDir: path.join(tmp, 'mismatch'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    const dMismatch = await waitStatus(tMismatch.id, ['completed', 'error']);
+    assert.equal(dMismatch.status, 'error');
+    assert.ok(dMismatch.error.includes('SHA-256'));
+    const mismatchTarget = path.join(tmp, 'mismatch', 'Qwen--Edge', 'model.gguf');
+    assert.equal(fs.existsSync(mismatchTarget), false);
+    assert.equal(fs.existsSync(`${mismatchTarget}.mpart`), false);
+
+    // 5) Corrupted same-size final file already on disk is detected and cleanly re-downloaded
+    const corruptRoot = path.join(tmp, 'repair', 'Qwen--Edge');
+    fs.mkdirSync(corruptRoot, { recursive: true });
+    const repairTarget = path.join(corruptRoot, 'model.gguf');
+    fs.writeFileSync(repairTarget, Buffer.alloc(size, 0));
+    const tRepair = mgr.startDownload({
+      repoId: 'Qwen/Edge',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'model.gguf', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'repair'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    const dRepair = await waitStatus(tRepair.id, ['completed', 'error']);
+    assert.equal(dRepair.status, 'completed', dRepair.error);
+    assert.equal(await computeFileSha256(repairTarget), state.weightsSha256);
   } finally {
     cdnSrv.close();
     hubSrv.close();

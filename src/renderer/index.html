@@ -1603,7 +1603,12 @@
             : (t.current_file ? [{ path: t.current_file, threads: 1 }] : []);
           const activePreview = activeList.slice(0, 3).map((af) => {
             const name = af.path.split('/').pop();
-            return `<code>${esc(name)}</code>${af.threads > 1 ? `(${af.threads}线程)` : ''}`;
+            const tag = af.verifying
+              ? '(校验SHA256)'
+              : af.threads > 1
+                ? `(${af.threads}线程)`
+                : '';
+            return `<code>${esc(name)}</code>${tag}`;
           }).join(' ');
           const extraActive = activeList.length > 3 ? ` +${activeList.length - 3}` : '';
 

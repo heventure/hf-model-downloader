@@ -82,6 +82,21 @@ function expandHome(p) {
   return p;
 }
 
+function normalizeSha256(val) {
+  const s = String(val || '').trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(s) ? s : '';
+}
+
+function computeFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
 function maskToken(token) {
   if (!token) return '';
   if (token.length <= 8) return '****';
@@ -676,7 +691,8 @@ async function fetchHfTree(endpoint, repoId, revision, headers) {
           queue.push(entry.path);
         } else if (entry.type === 'file') {
           const size = Number((entry.lfs && entry.lfs.size) || entry.size || 0);
-          files.push({ path: entry.path, size });
+          const sha256 = normalizeSha256(entry.lfs && entry.lfs.oid);
+          files.push({ path: entry.path, size, sha256 });
         }
       }
       nextUrl = parseNextLink(respHeaders.link);
@@ -876,7 +892,11 @@ async function fetchModelscopeFiles(
       if (!Array.isArray(rawFiles)) continue;
       const files = rawFiles
         .filter((e) => e && (!e.Type || e.Type === 'blob') && (e.Path || e.Name))
-        .map((e) => ({ path: e.Path || e.Name, size: Number(e.Size || 0) }))
+        .map((e) => ({
+          path: e.Path || e.Name,
+          size: Number(e.Size || 0),
+          sha256: normalizeSha256(e.Sha256),
+        }))
         .sort((a, b) => a.path.localeCompare(b.path));
       return {
         repo_id: msRepoId,
@@ -976,8 +996,9 @@ class DownloadManager {
       try {
         const expected = Number(f.size || 0);
         const finalPath = safeTargetPath(task.target_dir, f.path);
+        const mpartPath = `${finalPath}.mpart`;
+        const metaPath = `${mpartPath}.json`;
         const partPath = `${finalPath}.part`;
-        const metaPath = `${partPath}.meta.json`;
         if (fs.existsSync(finalPath)) {
           const st = fs.statSync(finalPath);
           if (expected === 0 || st.size === expected) {
@@ -987,7 +1008,7 @@ class DownloadManager {
           }
         }
         const meta = expected > 0 ? this._readMeta(metaPath, expected) : null;
-        if (meta) {
+        if (meta && fs.existsSync(mpartPath)) {
           downloaded += meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
         } else if (fs.existsSync(partPath)) {
           downloaded += fs.statSync(partPath).size;
@@ -1026,6 +1047,7 @@ class DownloadManager {
           files: item.files.map((f) => ({
             path: String(f.path || ''),
             size: Number(f.size || 0),
+            sha256: normalizeSha256(f.sha256),
           })),
           token: '',
           max_concurrent_files: clampInt(item.max_concurrent_files, 1, 8, 3),
@@ -1129,7 +1151,11 @@ class DownloadManager {
     const validatedFiles = files.map((f) => {
       const fpath = String(f.path || '');
       safeTargetPath(targetDir, fpath);
-      return { path: fpath, size: Number(f.size || 0) };
+      return {
+        path: fpath,
+        size: Number(f.size || 0),
+        sha256: normalizeSha256(f.sha256),
+      };
     });
 
     const task = {
@@ -1196,7 +1222,10 @@ class DownloadManager {
     const ac = new AbortController();
     task.abortControllers.add(ac);
     try {
-      const headers = { Range: 'bytes=0-0' };
+      const headers = {
+        Range: 'bytes=0-0',
+        'Accept-Encoding': 'identity',
+      };
       if (task.token) headers.Authorization = `Bearer ${task.token}`;
       const resp = await requestStream(url, {
         headers,
@@ -1218,13 +1247,31 @@ class DownloadManager {
     }
   }
 
-  async _downloadFileMultipart(task, f, url, finalPath, partPath, totalSize, onDeltaBytes) {
-    const metaPath = `${partPath}.meta.json`;
-    let meta = this._readMeta(metaPath, totalSize);
+  async _verifySha256OrThrow(filePath, expectedSha256, cleanupPaths, resetFn) {
+    if (!expectedSha256) return;
+    const actual = await computeFileSha256(filePath);
+    if (actual !== expectedSha256) {
+      for (const p of cleanupPaths) {
+        await fs.promises.rm(p, { force: true }).catch(() => {});
+      }
+      if (resetFn) resetFn();
+      throw new Error(
+        `SHA-256 校验失败 (预期 ${expectedSha256.slice(0, 12)}...，实际 ${actual.slice(0, 12)}...)，已清理损坏文件`
+      );
+    }
+  }
 
-    if (!meta && fs.existsSync(partPath)) {
-      const stat = await fs.promises.stat(partPath);
-      if (stat.size > 0 && stat.size < totalSize) {
+  async _downloadFileMultipart(task, f, url, finalPath, totalSize, onDeltaBytes, resetFileBytes) {
+    const mpartPath = `${finalPath}.mpart`;
+    const metaPath = `${mpartPath}.json`;
+    const metaTmpPath = `${metaPath}.tmp`;
+    const legacyPartPath = `${finalPath}.part`;
+
+    let meta = fs.existsSync(mpartPath) ? this._readMeta(metaPath, totalSize) : null;
+
+    if (!meta && fs.existsSync(legacyPartPath)) {
+      const st = await fs.promises.stat(legacyPartPath);
+      if (st.size > 0 && st.size <= totalSize) {
         return false;
       }
     }
@@ -1241,11 +1288,20 @@ class DownloadManager {
         cursor = end + 1;
       }
       meta = { totalSize, chunks };
-      fh = await fs.promises.open(partPath, 'w+');
+      resetFileBytes(f.path, 0);
+      fh = await fs.promises.open(mpartPath, 'w+');
       await fh.truncate(totalSize);
-      await fs.promises.writeFile(metaPath, JSON.stringify(meta), 'utf8');
+      await fs.promises.writeFile(metaTmpPath, JSON.stringify(meta), 'utf8');
+      await fs.promises.rename(metaTmpPath, metaPath);
     } else {
-      fh = await fs.promises.open(partPath, 'r+');
+      const st = await fs.promises.stat(mpartPath);
+      if (st.size !== totalSize) {
+        await fs.promises.rm(mpartPath, { force: true });
+        await fs.promises.rm(metaPath, { force: true });
+        resetFileBytes(f.path, 0);
+        return this._downloadFileMultipart(task, f, url, finalPath, totalSize, onDeltaBytes, resetFileBytes);
+      }
+      fh = await fs.promises.open(mpartPath, 'r+');
     }
 
     task.activeFiles.set(f.path, { path: f.path, threads: meta.chunks.length });
@@ -1259,7 +1315,10 @@ class DownloadManager {
       lastMetaWrite = now;
       const snapshot = JSON.stringify(meta);
       metaWriteChain = metaWriteChain
-        .then(() => fs.promises.writeFile(metaPath, snapshot, 'utf8'))
+        .then(async () => {
+          await fs.promises.writeFile(metaTmpPath, snapshot, 'utf8');
+          await fs.promises.rename(metaTmpPath, metaPath);
+        })
         .catch(() => {});
       return metaWriteChain;
     };
@@ -1271,7 +1330,10 @@ class DownloadManager {
         const ac = new AbortController();
         task.abortControllers.add(ac);
         try {
-          const headers = { Range: `bytes=${chunk.current}-${chunk.end}` };
+          const headers = {
+            Range: `bytes=${chunk.current}-${chunk.end}`,
+            'Accept-Encoding': 'identity',
+          };
           if (task.token) headers.Authorization = `Bearer ${task.token}`;
           const resp = await requestStream(url, {
             headers,
@@ -1280,85 +1342,55 @@ class DownloadManager {
           });
           if (resp.status !== 206) {
             resp.stream.destroy();
-            throw new Error(`服务器未返回 206 分片响应 (HTTP ${resp.status})`);
+            const err = new Error(`服务器未返回 206 分片响应 (HTTP ${resp.status})`);
+            err.noRetry = true;
+            throw err;
           }
 
-          let pos = chunk.current;
-          await new Promise((resolve, reject) => {
-            let done = false;
-            let writing = Promise.resolve();
-            const fail = (err) => {
-              if (done) return;
-              done = true;
-              resp.stream.destroy();
-              reject(err);
-            };
+          const cr = String(resp.headers['content-range'] || '');
+          const crMatch = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
+          if (
+            !crMatch ||
+            Number(crMatch[1]) !== chunk.current ||
+            Number(crMatch[3]) !== totalSize
+          ) {
+            resp.stream.destroy();
+            const err = new Error(`分片 Content-Range 校验失败: ${cr || '缺失'}`);
+            err.noRetry = true;
+            throw err;
+          }
 
-            resp.stream.on('data', (buf) => {
-              if (done) return;
-              const remain = chunk.end - pos + 1;
-              if (remain <= 0) {
-                resp.stream.destroy();
-                return;
-              }
-              const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
-              const writeOffset = pos;
-              pos += slice.length;
-              resp.stream.pause();
-              writing = writing
-                .then(async () => {
-                  if (task.cancelRequested || task.pauseRequested) {
-                    throw new Error('ABORTED');
-                  }
-                  let written = 0;
-                  while (written < slice.length) {
-                    const res = await fh.write(
-                      slice,
-                      written,
-                      slice.length - written,
-                      writeOffset + written
-                    );
-                    written += res.bytesWritten;
-                  }
-                  chunk.current = writeOffset + slice.length;
-                  onDeltaBytes(slice.length);
-                  saveMeta(false);
-                  if (!done && !task.cancelRequested && !task.pauseRequested) {
-                    resp.stream.resume();
-                  }
-                })
-                .catch(fail);
-            });
+          for await (const buf of resp.stream) {
+            if (task.cancelRequested || task.pauseRequested) return;
+            const remain = chunk.end - chunk.current + 1;
+            if (remain <= 0) break;
+            const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
+            const writeOffset = chunk.current;
+            let written = 0;
+            while (written < slice.length) {
+              const res = await fh.write(
+                slice,
+                written,
+                slice.length - written,
+                writeOffset + written
+              );
+              written += res.bytesWritten;
+            }
+            chunk.current = writeOffset + slice.length;
+            onDeltaBytes(slice.length);
+            saveMeta(false);
+          }
 
-            resp.stream.on('end', () => {
-              writing
-                .then(() => {
-                  if (!done) {
-                    done = true;
-                    resolve();
-                  }
-                })
-                .catch(fail);
-            });
-
-            resp.stream.on('close', () => {
-              writing
-                .then(() => {
-                  if (!done) {
-                    done = true;
-                    resolve();
-                  }
-                })
-                .catch(fail);
-            });
-
-            resp.stream.on('error', fail);
-          });
+          if (!resp.stream.complete && chunk.current <= chunk.end) {
+            throw new Error('分片响应流意外中断');
+          }
           retries = 0;
         } catch (err) {
           if (task.cancelRequested || task.pauseRequested) return;
+          if (err && err.noRetry) throw err;
           retries += 1;
-          if (retries > 3) throw err;
+          if (retries > 5) throw err;
+          await new Promise((r) => setTimeout(r, Math.min(2000, 200 * retries)));
         } finally {
           task.abortControllers.delete(ac);
         }
@@ -1382,8 +1414,26 @@ class DownloadManager {
       return true;
     }
 
-    await fs.promises.rename(partPath, finalPath);
+    const allComplete = meta.chunks.every((c) => c.current === c.end + 1);
+    const finalStat = await fs.promises.stat(mpartPath);
+    if (!allComplete || finalStat.size !== totalSize) {
+      throw new Error(`分片下载大小不完整 (${finalStat.size}/${totalSize})`);
+    }
+
+    if (f.sha256) {
+      task.activeFiles.set(f.path, { path: f.path, threads: 0, verifying: true });
+      this._emit(true);
+      await this._verifySha256OrThrow(
+        mpartPath,
+        f.sha256,
+        [mpartPath, metaPath, metaTmpPath],
+        () => resetFileBytes(f.path, 0)
+      );
+    }
+
+    await fs.promises.rename(mpartPath, finalPath);
     await fs.promises.rm(metaPath, { force: true });
+    await fs.promises.rm(metaTmpPath, { force: true });
     return true;
   }
 
@@ -1391,19 +1441,38 @@ class DownloadManager {
     let offset = 0;
     if (fs.existsSync(partPath)) {
       offset = (await fs.promises.stat(partPath)).size;
-    }
-
-    if (expected > 0 && offset === expected) {
-      await fs.promises.rename(partPath, finalPath);
-      resetFileBytes(f.path, expected);
-      return;
+      if (expected > 0 && offset > expected) {
+        await fs.promises.rm(partPath, { force: true });
+        offset = 0;
+      } else if (expected > 0 && offset === expected) {
+        if (f.sha256) {
+          task.activeFiles.set(f.path, { path: f.path, threads: 0, verifying: true });
+          this._emit(true);
+          try {
+            await this._verifySha256OrThrow(partPath, f.sha256, [partPath], () =>
+              resetFileBytes(f.path, 0)
+            );
+          } catch {
+            offset = 0;
+          }
+        }
+        if (offset === expected) {
+          await fs.promises.rename(partPath, finalPath);
+          resetFileBytes(f.path, expected);
+          return;
+        }
+      }
     }
 
     task.activeFiles.set(f.path, { path: f.path, threads: 1 });
     this._emit(true);
 
-    const downloadOne = async (startOffset) => {
-      const headers = {};
+    let fileBytes = offset;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (task.cancelRequested || task.pauseRequested) return;
+
+      const startOffset = fileBytes;
+      const headers = { 'Accept-Encoding': 'identity' };
       if (task.token) headers.Authorization = `Bearer ${task.token}`;
       if (startOffset > 0) headers.Range = `bytes=${startOffset}-`;
 
@@ -1419,14 +1488,35 @@ class DownloadManager {
       } catch (err) {
         task.abortControllers.delete(ac);
         if (err instanceof HttpRequestError && err.status === 416 && startOffset > 0) {
-          return downloadOne(0);
+          await fs.promises.rm(partPath, { force: true });
+          fileBytes = 0;
+          resetFileBytes(f.path, 0);
+          continue;
+        }
+        if (task.cancelRequested || task.pauseRequested) return;
+        if (attempt < 4) {
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          continue;
         }
         throw err;
       }
 
-      const append = resp.status === 206 && startOffset > 0;
-      let fileBytes = append ? startOffset : 0;
-      resetFileBytes(f.path, fileBytes);
+      let append = resp.status === 206 && startOffset > 0;
+      if (append) {
+        const cr = String(resp.headers['content-range'] || '');
+        const crMatch = cr.match(/^bytes\s+(\d+)-/i);
+        if (!crMatch || Number(crMatch[1]) !== startOffset) {
+          resp.stream.destroy();
+          task.abortControllers.delete(ac);
+          await fs.promises.rm(partPath, { force: true });
+          fileBytes = 0;
+          resetFileBytes(f.path, 0);
+          continue;
+        }
+      } else {
+        fileBytes = 0;
+        resetFileBytes(f.path, 0);
+      }
 
       if (expected === 0 && resp.headers['content-length']) {
         const cl = Number(resp.headers['content-length']);
@@ -1435,49 +1525,63 @@ class DownloadManager {
         }
       }
 
-      const outStream = fs.createWriteStream(partPath, {
-        flags: append ? 'a' : 'w',
-      });
-
+      const fh = await fs.promises.open(partPath, append ? 'r+' : 'w+');
       try {
-        await new Promise((resolve, reject) => {
-          let finished = false;
-          const cleanupAndReject = (err) => {
-            if (finished) return;
-            finished = true;
-            outStream.close(() => reject(err));
-          };
-
-          resp.stream.on('data', (chunk) => {
-            fileBytes += chunk.length;
-            resetFileBytes(f.path, fileBytes);
-
-            if (!outStream.write(chunk)) {
-              resp.stream.pause();
-              outStream.once('drain', () => resp.stream.resume());
-            }
-          });
-
-          resp.stream.on('end', () => {
-            if (finished) return;
-            finished = true;
-            outStream.end(() => resolve(fileBytes));
-          });
-
-          resp.stream.on('error', cleanupAndReject);
-          outStream.on('error', cleanupAndReject);
-        });
+        for await (const buf of resp.stream) {
+          if (task.cancelRequested || task.pauseRequested) return;
+          const writeOffset = fileBytes;
+          let written = 0;
+          while (written < buf.length) {
+            const res = await fh.write(
+              buf,
+              written,
+              buf.length - written,
+              writeOffset + written
+            );
+            written += res.bytesWritten;
+          }
+          fileBytes = writeOffset + buf.length;
+          resetFileBytes(f.path, fileBytes);
+        }
+      } catch (err) {
+        if (task.cancelRequested || task.pauseRequested) return;
+        if (attempt >= 4) throw err;
+        continue;
       } finally {
+        await fh.close();
         task.abortControllers.delete(ac);
       }
 
-      return fileBytes;
-    };
+      if (task.cancelRequested || task.pauseRequested) return;
 
-    await downloadOne(offset);
-    if (!task.cancelRequested && !task.pauseRequested) {
-      await fs.promises.rename(partPath, finalPath);
+      if (!resp.stream.complete) {
+        if (attempt < 4) continue;
+        throw new Error('HTTP 响应流意外中断');
+      }
+
+      if (expected > 0 && fileBytes < expected) {
+        if (attempt < 4) continue;
+        throw new Error(`文件下载不完整 (${fileBytes}/${expected})`);
+      }
+      break;
     }
+
+    if (task.cancelRequested || task.pauseRequested) return;
+
+    const st = await fs.promises.stat(partPath);
+    if (expected > 0 && st.size !== expected) {
+      throw new Error(`文件大小校验失败 (${st.size}/${expected})`);
+    }
+
+    if (f.sha256) {
+      task.activeFiles.set(f.path, { path: f.path, threads: 0, verifying: true });
+      this._emit(true);
+      await this._verifySha256OrThrow(partPath, f.sha256, [partPath], () =>
+        resetFileBytes(f.path, 0)
+      );
+    }
+
+    await fs.promises.rename(partPath, finalPath);
   }
 
   async _runTask(task) {
@@ -1513,19 +1617,30 @@ class DownloadManager {
     for (const f of task.files) {
       const expected = Number(f.size || 0);
       const finalPath = safeTargetPath(targetRoot, f.path);
+      const mpartPath = `${finalPath}.mpart`;
+      const metaPath = `${mpartPath}.json`;
       const partPath = `${finalPath}.part`;
-      const metaPath = `${partPath}.meta.json`;
 
       if (fs.existsSync(finalPath)) {
         const stat = await fs.promises.stat(finalPath);
         if (expected === 0 || stat.size === expected) {
-          fileBytesMap.set(f.path, stat.size);
-          completedFiles += 1;
-          continue;
+          let intact = true;
+          if (f.sha256) {
+            const actual = await computeFileSha256(finalPath);
+            if (actual !== f.sha256) {
+              intact = false;
+              await fs.promises.rm(finalPath, { force: true });
+            }
+          }
+          if (intact) {
+            fileBytesMap.set(f.path, stat.size);
+            completedFiles += 1;
+            continue;
+          }
         }
       }
 
-      const meta = expected > 0 ? this._readMeta(metaPath, expected) : null;
+      const meta = expected > 0 && fs.existsSync(mpartPath) ? this._readMeta(metaPath, expected) : null;
       if (meta) {
         const doneBytes = meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
         fileBytesMap.set(f.path, doneBytes);
@@ -1612,9 +1727,9 @@ class DownloadManager {
                   f,
                   url,
                   finalPath,
-                  partPath,
                   expected,
-                  (delta) => addDeltaBytes(f.path, delta)
+                  (delta) => addDeltaBytes(f.path, delta),
+                  resetFileBytes
                 );
               }
             }
@@ -1695,9 +1810,16 @@ class DownloadManager {
   async _cleanupParts(task) {
     for (const f of task.files) {
       try {
-        const part = `${safeTargetPath(task.target_dir, f.path)}.part`;
-        await fs.promises.rm(part, { force: true });
-        await fs.promises.rm(`${part}.meta.json`, { force: true });
+        const finalPath = safeTargetPath(task.target_dir, f.path);
+        for (const p of [
+          `${finalPath}.mpart`,
+          `${finalPath}.mpart.json`,
+          `${finalPath}.mpart.json.tmp`,
+          `${finalPath}.part`,
+          `${finalPath}.part.meta.json`,
+        ]) {
+          await fs.promises.rm(p, { force: true });
+        }
       } catch {
         // Ignore cleanup errors
       }
@@ -2293,5 +2415,6 @@ module.exports = {
   fetchModelscopeFiles,
   safeTargetPath,
   sanitizeRepoDirname,
+  computeFileSha256,
   DownloadManager,
 };
