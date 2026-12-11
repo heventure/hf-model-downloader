@@ -18,6 +18,15 @@ contextBridge.exposeInMainWorld('hfApi', {
   resumeTask: (id) => ipcRenderer.invoke('download:resume', id),
   cancelTask: (id) => ipcRenderer.invoke('download:cancel', id),
   removeTask: (id) => ipcRenderer.invoke('download:remove', id),
+  getVersion: () => ipcRenderer.invoke('app:version'),
+  checkUpdate: () => ipcRenderer.invoke('update:check'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  openReleaseUrl: (url) => ipcRenderer.invoke('update:openRelease', url),
+  onUpdateStatus: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('update:status', handler);
+    return () => ipcRenderer.removeListener('update:status', handler);
+  },
   onTasksUpdate: (callback) => {
     const handler = (_event, tasks) => callback(tasks);
     ipcRenderer.on('tasks:update', handler);

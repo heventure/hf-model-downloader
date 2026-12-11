@@ -1,6 +1,6 @@
 {
   "name": "hf-model-downloader",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Cross-platform HuggingFace & ModelScope model downloader desktop app",
   "author": "heventure",
   "license": "MIT",
@@ -32,6 +32,7 @@
   "build": {
     "appId": "com.hfdownloader.app",
     "productName": "HF Model Downloader",
+    "afterPack": "scripts/adhoc-sign.js",
     "directories": {
       "output": "dist",
       "buildResources": "build"

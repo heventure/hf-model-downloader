@@ -13,14 +13,19 @@ const {
   DownloadManager,
   analyzeModelAdaptation,
   buildVariantPresets,
+  checkForUpdates,
   checkModelscopeMirror,
+  compareSemver,
   computeFileSha256,
   detectHardware,
+  downloadUpdateAsset,
   extractCardVersions,
   fetchModelscopeFiles,
   inspectHfModel,
   parseHfInput,
+  parseSha256Sums,
   safeTargetPath,
+  selectReleaseAsset,
 } = require('../src/core');
 
 function startMockServers() {
@@ -892,6 +897,137 @@ test('integrity protection: mid-chunk retry, bad Content-Range, truncated single
   } finally {
     cdnSrv.close();
     hubSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('updater: compareSemver, parseSha256Sums, selectReleaseAsset, checkForUpdates, downloadUpdateAsset', async () => {
+  assert.equal(compareSemver('1.0.2', '1.0.1'), 1);
+  assert.equal(compareSemver('v1.2.0', '1.1.9'), 1);
+  assert.equal(compareSemver('v1.0.2', '1.0.2'), 0);
+  assert.equal(compareSemver('1.0.1', '1.0.2'), -1);
+
+  const dmgPayload = Buffer.from('FAKE_DMG_BINARY_DATA_'.repeat(300));
+  const dmgSha = crypto.createHash('sha256').update(dmgPayload).digest('hex');
+  const sumsText =
+    `${dmgSha}  HF-Model-Downloader-1.0.2-mac-arm64.dmg\n` +
+    `${'a'.repeat(64)}  HF-Model-Downloader-1.0.2-win-x64-Setup.exe\n`;
+  const parsedSums = parseSha256Sums(sumsText);
+  assert.equal(parsedSums.get('HF-Model-Downloader-1.0.2-mac-arm64.dmg'), dmgSha);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-upd-'));
+  let srv;
+  try {
+    let base = '';
+    srv = http.createServer((req, res) => {
+      if (req.url === '/repos/heventure/hf-model-downloader/releases/latest') {
+        const body = JSON.stringify({
+          tag_name: 'v1.0.2',
+          html_url: 'https://github.com/heventure/hf-model-downloader/releases/tag/v1.0.2',
+          body: '## Highlights\n- Ad-hoc sign\n- Auto update',
+          published_at: '2026-12-11T04:00:00Z',
+          assets: [
+            {
+              name: 'HF-Model-Downloader-1.0.2-mac-arm64.dmg',
+              size: dmgPayload.length,
+              browser_download_url: `${base}/dl/mac-arm64.dmg`,
+            },
+            {
+              name: 'HF-Model-Downloader-1.0.2-win-x64-Setup.exe',
+              size: 1234,
+              browser_download_url: `${base}/dl/win-x64.exe`,
+            },
+            {
+              name: 'SHA256SUMS.txt',
+              size: sumsText.length,
+              browser_download_url: `${base}/dl/SHA256SUMS.txt`,
+            },
+          ],
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(body);
+        return;
+      }
+      if (req.url === '/dl/SHA256SUMS.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(sumsText);
+        return;
+      }
+      if (req.url === '/dl/mac-arm64.dmg') {
+        res.writeHead(200, { 'Content-Length': String(dmgPayload.length) });
+        res.end(dmgPayload);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => {
+      srv.listen(0, '127.0.0.1', () => {
+        base = `http://127.0.0.1:${srv.address().port}`;
+        resolve();
+      });
+    });
+
+    assert.equal(
+      selectReleaseAsset(
+        [
+          { name: 'HF-Model-Downloader-1.0.2-mac-arm64.dmg', browser_download_url: 'https://x/a.dmg' },
+          { name: 'HF-Model-Downloader-1.0.2-win-x64-Setup.exe', browser_download_url: 'https://x/b.exe' },
+        ],
+        'win32',
+        'x64'
+      ).name,
+      'HF-Model-Downloader-1.0.2-win-x64-Setup.exe'
+    );
+
+    const up = await checkForUpdates({
+      currentVersion: '1.0.1',
+      platform: 'darwin',
+      arch: 'arm64',
+      apiBase: base,
+    });
+    assert.equal(up.has_update, true);
+    assert.equal(up.latest_version, '1.0.2');
+    assert.equal(up.asset.name, 'HF-Model-Downloader-1.0.2-mac-arm64.dmg');
+    assert.equal(up.asset.sha256, dmgSha);
+
+    const same = await checkForUpdates({
+      currentVersion: '1.0.2',
+      platform: 'darwin',
+      arch: 'arm64',
+      apiBase: base,
+    });
+    assert.equal(same.has_update, false);
+
+    const progressEvents = [];
+    const dest = path.join(tmp, 'update.dmg');
+    await downloadUpdateAsset({
+      url: up.asset.url,
+      destPath: dest,
+      expectedSize: up.asset.size,
+      expectedSha256: up.asset.sha256,
+      onProgress: (p) => progressEvents.push(p),
+    });
+    assert.deepEqual(fs.readFileSync(dest), dmgPayload);
+    assert.ok(progressEvents.some((p) => p.percent === 100));
+
+    // Reject SHA-256 mismatch
+    const badDest = path.join(tmp, 'bad.dmg');
+    await assert.rejects(
+      () =>
+        downloadUpdateAsset({
+          url: up.asset.url,
+          destPath: badDest,
+          expectedSize: up.asset.size,
+          expectedSha256: '0'.repeat(64),
+        }),
+      /SHA-256/
+    );
+    assert.equal(fs.existsSync(badDest), false);
+    assert.equal(fs.existsSync(`${badDest}.part`), false);
+  } finally {
+    if (srv) srv.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

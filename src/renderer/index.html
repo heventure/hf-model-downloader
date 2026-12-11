@@ -757,6 +757,7 @@
     <div class="topbar-actions">
       <button id="routePill" class="pill" type="button" title="点击切换下载线路"></button>
       <button id="tasksToggleBtn" class="pill hidden" type="button"></button>
+      <button id="updatePill" class="pill active-green hidden" type="button"></button>
       <button id="openSettingsBtn" class="btn btn-sm" type="button">设置</button>
     </div>
   </header>
@@ -920,9 +921,44 @@
         </div>
       </div>
 
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:18px;">
-        <button id="cancelSettingsBtn" class="btn" type="button">取消</button>
-        <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存设置</button>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:18px; padding-top:14px; border-top:1px solid var(--border);">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span id="appVersionText" style="font-size:12px; color:var(--text-muted);"></span>
+          <button id="checkUpdateBtn" class="btn btn-sm" type="button">检查更新</button>
+          <span id="checkUpdateStatus" style="font-size:12px; color:var(--text-muted);"></span>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button id="cancelSettingsBtn" class="btn" type="button">取消</button>
+          <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Update Modal -->
+  <div id="updateModal" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="updateTitle">
+      <div class="modal-head">
+        <h2 id="updateTitle">发现新版本</h2>
+        <button id="closeUpdateBtn" class="btn btn-sm btn-ghost" type="button">关闭</button>
+      </div>
+      <div style="margin-bottom:12px; font-size:13px;">
+        <div id="updateVersionSummary" style="font-weight:600; margin-bottom:4px;"></div>
+        <div id="updateAssetMeta" style="font-size:12px; color:var(--text-muted);"></div>
+      </div>
+      <div id="updateNotesWrap" class="disclosure-body" style="border:1px solid var(--border); border-radius:10px; margin-bottom:14px; max-height:220px; overflow-y:auto;">
+        <div id="updateNotes" class="markdown-body"></div>
+      </div>
+      <div id="updateProgressWrap" class="hidden" style="margin-bottom:14px;">
+        <div class="progress-track">
+          <div id="updateProgressFill" class="progress-fill" style="width:0%"></div>
+        </div>
+        <div id="updateStatusText" style="font-size:12px; color:var(--text-muted);"></div>
+      </div>
+      <div id="updateErrorBox" class="error-banner hidden" style="margin-bottom:12px;"></div>
+      <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+        <button id="openReleasePageBtn" class="btn" type="button">在 GitHub 查看</button>
+        <button id="installUpdateBtn" class="btn btn-primary" type="button">立即下载并更新</button>
       </div>
     </div>
   </div>
@@ -950,6 +986,8 @@
       adaptation: null,
       adapterChoices: {},
       adapterManualOverride: false,
+      appVersion: '',
+      updateInfo: null,
       msInfo: null,
       tasks: [],
       settingsDraftMirror: false,
@@ -1799,15 +1837,144 @@
       }
     };
 
+    async function loadVersion() {
+      try {
+        state.appVersion = await window.hfApi.getVersion();
+        $('appVersionText').textContent = `当前版本 v${state.appVersion}`;
+      } catch {
+        // Ignore
+      }
+    }
+
+    function openUpdateModal(info) {
+      if (!info) return;
+      state.updateInfo = info;
+      $('updateTitle').textContent = `发现新版本 v${info.latest_version}`;
+      $('updateVersionSummary').textContent = `v${info.current_version} → v${info.latest_version}`;
+      $('updateAssetMeta').textContent = info.asset
+        ? `安装包：${info.asset.name}${info.asset.size ? ` · ${fmtBytes(info.asset.size)}` : ''}`
+        : '未找到当前平台直装包，请点击“在 GitHub 查看”手动下载。';
+
+      const notesEl = $('updateNotes');
+      const notes = (info.release_notes || '').trim() || '暂无更新说明。';
+      if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+        notesEl.innerHTML = DOMPurify.sanitize(marked.parse(notes, { gfm: true }), {
+          USE_PROFILES: { html: true },
+        });
+      } else {
+        notesEl.textContent = notes;
+      }
+
+      $('updateErrorBox').classList.add('hidden');
+      $('updateProgressWrap').classList.add('hidden');
+      $('updateProgressFill').style.width = '0%';
+      $('installUpdateBtn').disabled = !info.asset;
+      $('installUpdateBtn').textContent = '立即下载并更新';
+      $('updateModal').classList.remove('hidden');
+    }
+
+    function closeUpdateModal() {
+      $('updateModal').classList.add('hidden');
+    }
+
+    async function runUpdateCheck(silent = false) {
+      const btn = $('checkUpdateBtn');
+      const statusEl = $('checkUpdateStatus');
+      if (!silent) {
+        btn.disabled = true;
+        btn.textContent = '检查中...';
+        statusEl.textContent = '';
+      }
+      try {
+        const info = await window.hfApi.checkUpdate();
+        state.updateInfo = info;
+        if (info.has_update) {
+          const pill = $('updatePill');
+          pill.textContent = `发现新版本 v${info.latest_version}`;
+          pill.classList.remove('hidden');
+          if (!silent) {
+            statusEl.textContent = `有新版本 v${info.latest_version}`;
+            closeSettings();
+            openUpdateModal(info);
+          }
+        } else if (!silent) {
+          statusEl.textContent = '已是最新版本';
+          showToast('当前已是最新版本');
+        }
+      } catch (err) {
+        if (!silent) {
+          statusEl.textContent = '检查失败';
+          showToast('检查更新失败: ' + cleanErr(err));
+        }
+      } finally {
+        if (!silent) {
+          btn.disabled = false;
+          btn.textContent = '检查更新';
+        }
+      }
+    }
+
+    $('updatePill').onclick = () => {
+      if (state.updateInfo) openUpdateModal(state.updateInfo);
+    };
+    $('checkUpdateBtn').onclick = () => runUpdateCheck(false);
+    $('closeUpdateBtn').onclick = closeUpdateModal;
+    $('openReleasePageBtn').onclick = () => {
+      if (state.updateInfo?.release_url) {
+        window.hfApi.openReleaseUrl(state.updateInfo.release_url);
+      }
+    };
+    $('installUpdateBtn').onclick = async () => {
+      $('updateErrorBox').classList.add('hidden');
+      $('installUpdateBtn').disabled = true;
+      $('installUpdateBtn').textContent = '更新中...';
+      $('updateProgressWrap').classList.remove('hidden');
+      try {
+        await window.hfApi.installUpdate();
+      } catch (err) {
+        $('updateErrorBox').textContent = cleanErr(err);
+        $('updateErrorBox').classList.remove('hidden');
+        $('installUpdateBtn').disabled = false;
+        $('installUpdateBtn').textContent = '重试更新';
+      }
+    };
+
+    window.hfApi.onUpdateStatus((p) => {
+      if (!p) return;
+      $('updateProgressWrap').classList.remove('hidden');
+      if (p.stage === 'downloading') {
+        const pct = Number(p.percent || 0);
+        $('updateProgressFill').style.width = `${pct.toFixed(1)}%`;
+        $('updateStatusText').textContent = p.total
+          ? `下载中 ${pct.toFixed(1)}% · ${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}`
+          : `下载中 · ${fmtBytes(p.downloaded)}`;
+      } else if (p.stage === 'verifying') {
+        $('updateProgressFill').style.width = '100%';
+        $('updateStatusText').textContent = '正在校验 SHA-256...';
+      } else if (p.stage === 'installing') {
+        $('updateProgressFill').style.width = '100%';
+        $('updateStatusText').textContent = '正在安装更新并重启应用...';
+      } else if (p.stage === 'opened') {
+        $('updateStatusText').textContent = '已打开安装包，请按提示完成安装。';
+        $('installUpdateBtn').disabled = false;
+        $('installUpdateBtn').textContent = '已完成下载';
+      } else if (p.stage === 'error') {
+        $('updateErrorBox').textContent = p.error || '更新失败';
+        $('updateErrorBox').classList.remove('hidden');
+      }
+    });
+
     window.hfApi.onTasksUpdate((tasks) => {
       state.tasks = tasks || [];
       renderTasks();
     });
 
     (async () => {
+      await loadVersion();
       await loadConfig();
       state.tasks = await window.hfApi.listTasks();
       renderTasks();
+      setTimeout(() => runUpdateCheck(true), 3000);
     })();
   </script>
 </body>

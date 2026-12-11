@@ -2399,10 +2399,210 @@ function analyzeModelAdaptation(repoId, files, hardware) {
   };
 }
 
+const GITHUB_REPO = 'heventure/hf-model-downloader';
+
+function compareSemver(a, b) {
+  const parse = (v) => {
+    const core = String(v || '').trim().replace(/^v/i, '').split(/[-+]/)[0];
+    const parts = core.split('.').map((n) => Number.parseInt(n, 10) || 0);
+    return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] > pb[i]) return 1;
+    if (pa[i] < pb[i]) return -1;
+  }
+  return 0;
+}
+
+function parseSha256Sums(text) {
+  const map = new Map();
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+    if (m) {
+      map.set(path.posix.basename(m[2].trim()), m[1].toLowerCase());
+    }
+  }
+  return map;
+}
+
+function isAllowedUpdateUrl(urlStr) {
+  if (typeof urlStr !== 'string') return false;
+  return (
+    urlStr.startsWith('https://') ||
+    urlStr.startsWith('http://127.0.0.1') ||
+    urlStr.startsWith('http://localhost')
+  );
+}
+
+function selectReleaseAsset(assets, platform = process.platform, arch = process.arch) {
+  if (!Array.isArray(assets)) return null;
+  const valid = assets.filter(
+    (a) => a && typeof a.name === 'string' && isAllowedUpdateUrl(a.browser_download_url)
+  );
+  const targetArch = arch === 'arm64' ? 'arm64' : 'x64';
+  if (platform === 'darwin') {
+    return (
+      valid.find((a) => {
+        const lower = a.name.toLowerCase();
+        return lower.endsWith('.dmg') && lower.includes(targetArch);
+      }) || null
+    );
+  }
+  if (platform === 'win32') {
+    return (
+      valid.find((a) => {
+        const lower = a.name.toLowerCase();
+        return lower.endsWith('.exe') && lower.includes(targetArch);
+      }) || null
+    );
+  }
+  return null;
+}
+
+async function checkForUpdates({
+  currentVersion,
+  platform = process.platform,
+  arch = process.arch,
+  apiBase = 'https://api.github.com',
+  repo = GITHUB_REPO,
+} = {}) {
+  const base = apiBase.replace(/\/+$/, '');
+  const { data: rel } = await httpJson(`${base}/repos/${repo}/releases/latest`, {
+    headers: { Accept: 'application/vnd.github+json' },
+    timeout: 10000,
+  });
+  if (!rel || typeof rel !== 'object') {
+    throw new HttpRequestError(502, 'GitHub Release 接口返回格式无效');
+  }
+
+  const latestVersion = String(rel.tag_name || rel.name || '')
+    .trim()
+    .replace(/^v/i, '');
+  const cleanCurrent = String(currentVersion || '').trim().replace(/^v/i, '');
+  const hasUpdate = Boolean(latestVersion) && compareSemver(latestVersion, cleanCurrent) > 0;
+
+  const matched = selectReleaseAsset(rel.assets, platform, arch);
+  let sha256 = '';
+  if (matched && Array.isArray(rel.assets)) {
+    const sumAsset = rel.assets.find(
+      (a) =>
+        a &&
+        String(a.name || '').toLowerCase() === 'sha256sums.txt' &&
+        isAllowedUpdateUrl(a.browser_download_url)
+    );
+    if (sumAsset) {
+      try {
+        const sumText = await httpText(sumAsset.browser_download_url, { timeout: 8000 });
+        sha256 = parseSha256Sums(sumText).get(matched.name) || '';
+      } catch {
+        // Best-effort checksum lookup
+      }
+    }
+  }
+
+  return {
+    current_version: cleanCurrent,
+    latest_version: latestVersion,
+    has_update: hasUpdate,
+    release_url: rel.html_url || `https://github.com/${repo}/releases/latest`,
+    release_notes: String(rel.body || ''),
+    published_at: rel.published_at || '',
+    asset: matched
+      ? {
+          name: matched.name,
+          size: Number(matched.size || 0),
+          url: matched.browser_download_url,
+          sha256,
+        }
+      : null,
+  };
+}
+
+async function downloadUpdateAsset({
+  url,
+  destPath,
+  expectedSize = 0,
+  expectedSha256 = '',
+  onProgress = null,
+  signal = null,
+}) {
+  if (!isAllowedUpdateUrl(url)) {
+    throw new Error('非法的更新下载地址');
+  }
+  const absDest = path.resolve(destPath);
+  const partPath = `${absDest}.part`;
+  await fs.promises.mkdir(path.dirname(absDest), { recursive: true });
+  await fs.promises.rm(partPath, { force: true });
+
+  const resp = await requestStream(url, {
+    headers: { 'Accept-Encoding': 'identity' },
+    timeout: 30000,
+    signal,
+  });
+
+  const total = expectedSize || Number(resp.headers['content-length'] || 0) || 0;
+  let downloaded = 0;
+  let lastEmit = 0;
+  const emitProgress = (force = false) => {
+    if (typeof onProgress !== 'function') return;
+    const now = Date.now();
+    if (!force && now - lastEmit < 120) return;
+    lastEmit = now;
+    const percent = total > 0 ? Math.min(100, Math.round((downloaded / total) * 1000) / 10) : 0;
+    onProgress({ downloaded, total, percent });
+  };
+
+  const fh = await fs.promises.open(partPath, 'w+');
+  try {
+    for await (const buf of resp.stream) {
+      let written = 0;
+      while (written < buf.length) {
+        const res = await fh.write(buf, written, buf.length - written, downloaded + written);
+        written += res.bytesWritten;
+      }
+      downloaded += buf.length;
+      emitProgress(false);
+    }
+  } catch (err) {
+    await fh.close().catch(() => {});
+    await fs.promises.rm(partPath, { force: true }).catch(() => {});
+    throw err;
+  }
+  await fh.close();
+
+  if (!resp.stream.complete) {
+    await fs.promises.rm(partPath, { force: true });
+    throw new Error('更新包下载流意外中断');
+  }
+  if (expectedSize > 0 && downloaded !== expectedSize) {
+    await fs.promises.rm(partPath, { force: true });
+    throw new Error(`更新包大小校验失败 (${downloaded}/${expectedSize})`);
+  }
+
+  emitProgress(true);
+
+  const normSha = normalizeSha256(expectedSha256);
+  if (normSha) {
+    const actual = await computeFileSha256(partPath);
+    if (actual !== normSha) {
+      await fs.promises.rm(partPath, { force: true });
+      throw new Error(
+        `更新包 SHA-256 校验失败 (预期 ${normSha.slice(0, 12)}...，实际 ${actual.slice(0, 12)}...)`
+      );
+    }
+  }
+
+  await fs.promises.rename(partPath, absDest);
+  return absDest;
+}
+
 module.exports = {
   DEFAULT_HF_ENDPOINT,
   DEFAULT_HF_MIRROR,
   DEFAULT_MODELSCOPE_BASE,
+  GITHUB_REPO,
   HttpRequestError,
   ConfigStore,
   parseHfInput,
@@ -2416,5 +2616,10 @@ module.exports = {
   safeTargetPath,
   sanitizeRepoDirname,
   computeFileSha256,
+  compareSemver,
+  parseSha256Sums,
+  selectReleaseAsset,
+  checkForUpdates,
+  downloadUpdateAsset,
   DownloadManager,
 };
