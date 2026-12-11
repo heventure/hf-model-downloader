@@ -918,7 +918,9 @@
         <div class="input-group">
           <input id="downloadDirInput" class="input" type="text" />
           <button id="pickDirBtn" class="btn btn-sm" type="button">选择目录</button>
+          <button id="resetDefaultDirBtn" class="btn btn-sm" type="button" title="恢复为 hf CLI 默认缓存目录">HF 默认</button>
         </div>
+        <div class="field-hint">默认对齐 hf CLI 缓存目录（兼容 HF_HUB_CACHE / HF_HOME 与 huggingface_hub 缓存结构）。</div>
       </div>
 
       <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:18px; padding-top:14px; border-top:1px solid var(--border);">
@@ -1567,14 +1569,32 @@
     }
 
     async function startDownload() {
-      const filesToDownload = state.files.filter((f) => state.selectedFiles.has(f.path));
-      if (!filesToDownload.length) return;
+      const selected = state.files.filter((f) => state.selectedFiles.has(f.path));
+      if (!selected.length) return;
+      const useHfCache = Boolean(state.model && state.model.commit_sha);
+      const hfByPath = new Map(
+        ((state.model && state.model.files) || []).map((mf) => [mf.path, mf])
+      );
+      const filesToDownload = selected.map((f) => {
+        if (!useHfCache) return f;
+        const hfMatch = hfByPath.get(f.path);
+        const matchedEtag =
+          state.activeSource === 'modelscope' &&
+          hfMatch &&
+          (!f.sha256 || !hfMatch.sha256 || f.sha256 === hfMatch.sha256)
+            ? hfMatch.etag || ''
+            : '';
+        return { ...f, etag: f.etag || matchedEtag };
+      });
       $('startDownloadBtn').disabled = true;
       try {
         await window.hfApi.startDownload({
           repoId: state.activeRepoId,
           source: state.activeSource,
           revision: state.activeRevision,
+          commitSha: useHfCache ? state.model.commit_sha : '',
+          cacheRepoId: useHfCache ? state.model.repo_id : '',
+          cacheRevision: useHfCache ? state.model.revision : '',
           files: filesToDownload,
         });
         showToast('已添加到下载队列');
@@ -1815,6 +1835,11 @@
       $('tokenStatusHint').textContent = '将在保存后清除已保存的 HF Token。';
     };
     $('pickDirBtn').onclick = () => pickDir(false);
+    $('resetDefaultDirBtn').onclick = () => {
+      if (state.config && state.config.default_download_dir) {
+        $('downloadDirInput').value = state.config.default_download_dir;
+      }
+    };
     $('quickChangeDir').onclick = () => pickDir(true);
 
     $('routePill').onclick = async () => {

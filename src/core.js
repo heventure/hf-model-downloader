@@ -73,18 +73,49 @@ class HttpRequestError extends Error {
   }
 }
 
-function expandHome(p) {
+function expandHome(p, homedir = os.homedir()) {
   if (!p || typeof p !== 'string') return p;
-  if (p === '~') return os.homedir();
+  if (p === '~') return homedir;
   if (p.startsWith('~/') || p.startsWith('~\\')) {
-    return path.join(os.homedir(), p.slice(2));
+    return path.join(homedir, p.slice(2));
   }
   return p;
+}
+
+function getDefaultHfCacheDir(env = process.env, homedir = os.homedir()) {
+  const pick = (k) => {
+    const v = env && typeof env[k] === 'string' ? env[k].trim() : '';
+    return v ? path.resolve(expandHome(v, homedir)) : '';
+  };
+  const hubCache = pick('HF_HUB_CACHE') || pick('HUGGINGFACE_HUB_CACHE');
+  if (hubCache) return hubCache;
+  const hfHome = pick('HF_HOME');
+  if (hfHome) return path.join(hfHome, 'hub');
+  const xdg = pick('XDG_CACHE_HOME') || path.join(homedir, '.cache');
+  return path.join(xdg, 'huggingface', 'hub');
 }
 
 function normalizeSha256(val) {
   const s = String(val || '').trim().toLowerCase();
   return /^[a-f0-9]{64}$/.test(s) ? s : '';
+}
+
+function normalizeGitOid(val) {
+  const s = String(val || '').trim().toLowerCase();
+  return /^[a-f0-9]{40}$/.test(s) ? s : '';
+}
+
+function normalizeBlobId(val) {
+  const s = String(val || '').trim().toLowerCase();
+  return /^[a-f0-9]{40,64}$/.test(s) ? s : '';
+}
+
+function hfRepoFolderName(repoId) {
+  const parts = String(repoId || '')
+    .trim()
+    .split('/')
+    .filter(Boolean);
+  return ['models', ...parts].join('--').replace(/[<>:"\\|?*]/g, '_');
 }
 
 function computeFileSha256(filePath) {
@@ -111,16 +142,24 @@ function clampInt(val, min, max, fallback) {
 }
 
 class ConfigStore {
-  constructor(filePath, defaultDownloadDir) {
+  constructor(filePath, defaultDownloadDir, legacyDefaultDirs = []) {
     this.filePath = path.resolve(filePath);
-    this.defaultDownloadDir =
-      defaultDownloadDir || path.join(os.homedir(), 'Downloads', 'hf_models');
+    this.defaultDownloadDir = defaultDownloadDir
+      ? path.resolve(expandHome(defaultDownloadDir))
+      : getDefaultHfCacheDir();
+    this.legacyDefaultDirs = [
+      path.resolve(path.join(os.homedir(), 'Downloads', 'hf_models')),
+      ...(Array.isArray(legacyDefaultDirs) ? legacyDefaultDirs : [])
+        .filter(Boolean)
+        .map((d) => path.resolve(expandHome(d))),
+    ];
     this.data = this._defaults();
     this._load();
   }
 
   _defaults() {
     return {
+      config_version: 2,
       use_hf_mirror: false,
       hf_mirror_url: DEFAULT_HF_MIRROR,
       check_modelscope: true,
@@ -131,15 +170,44 @@ class ConfigStore {
     };
   }
 
+  _isSamePath(a, b) {
+    const pa = path.resolve(expandHome(a));
+    const pb = path.resolve(expandHome(b));
+    return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+  }
+
   _load() {
     if (!fs.existsSync(this.filePath)) return;
+    let migrated = false;
     try {
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       if (raw && typeof raw === 'object') {
-        this._applyPatch(raw);
+        const ver = Number(raw.config_version || 0);
+        if (ver < 2) {
+          if (
+            typeof raw.download_dir === 'string' &&
+            raw.download_dir.trim() &&
+            this.legacyDefaultDirs.some((d) => this._isSamePath(raw.download_dir, d))
+          ) {
+            delete raw.download_dir;
+          }
+          this._applyPatch(raw);
+          this.data.config_version = 2;
+          migrated = true;
+        } else {
+          this._applyPatch(raw);
+          this.data.config_version = ver;
+        }
       }
     } catch {
       // Ignore corrupt config on startup
+    }
+    if (migrated) {
+      try {
+        this._save();
+      } catch {
+        // Best-effort migration persistence
+      }
     }
   }
 
@@ -211,6 +279,7 @@ class ConfigStore {
       hf_mirror_url: this.data.hf_mirror_url,
       check_modelscope: this.data.check_modelscope,
       download_dir: this.data.download_dir,
+      default_download_dir: this.defaultDownloadDir,
       has_token: Boolean(this.data.hf_token),
       token_preview: maskToken(this.data.hf_token),
       max_concurrent_files: this.data.max_concurrent_files,
@@ -692,7 +761,8 @@ async function fetchHfTree(endpoint, repoId, revision, headers) {
         } else if (entry.type === 'file') {
           const size = Number((entry.lfs && entry.lfs.size) || entry.size || 0);
           const sha256 = normalizeSha256(entry.lfs && entry.lfs.oid);
-          files.push({ path: entry.path, size, sha256 });
+          const etag = sha256 || normalizeGitOid(entry.oid);
+          files.push({ path: entry.path, size, sha256, etag });
         }
       }
       nextUrl = parseNextLink(respHeaders.link);
@@ -728,10 +798,22 @@ async function inspectHfModel({
     );
     if (refsData && typeof refsData === 'object') {
       for (const b of refsData.branches || []) {
-        if (b && b.name) revisions.push({ name: b.name, type: 'branch' });
+        if (b && b.name) {
+          revisions.push({
+            name: b.name,
+            type: 'branch',
+            commit: normalizeGitOid(b.targetCommit),
+          });
+        }
       }
       for (const t of refsData.tags || []) {
-        if (t && t.name) revisions.push({ name: t.name, type: 'tag' });
+        if (t && t.name) {
+          revisions.push({
+            name: t.name,
+            type: 'tag',
+            commit: normalizeGitOid(t.targetCommit),
+          });
+        }
       }
     }
   } catch {
@@ -739,12 +821,31 @@ async function inspectHfModel({
   }
 
   if (!revisions.length) {
-    revisions.push({ name: 'main', type: 'branch' });
+    revisions.push({ name: 'main', type: 'branch', commit: normalizeGitOid(meta.sha) });
   }
 
   const activeRev = revision || revisions[0].name;
   if (revision && !revisions.some((r) => r.name === revision)) {
-    revisions.unshift({ name: revision, type: 'ref' });
+    revisions.unshift({ name: revision, type: 'ref', commit: normalizeGitOid(revision) });
+  }
+
+  const matchedRev = revisions.find((r) => r.name === activeRev);
+  let commitSha = (matchedRev && matchedRev.commit) || normalizeGitOid(activeRev);
+  if (!commitSha && (activeRev === 'main' || revisions.every((r) => !r.commit))) {
+    commitSha = normalizeGitOid(meta.sha);
+  }
+  if (!commitSha) {
+    try {
+      const { data: revMeta } = await httpJson(
+        `${cleanEndpoint}/api/models/${repoId}/revision/${encodeURIComponent(activeRev)}`,
+        { headers, timeout: 8000 }
+      );
+      if (revMeta && typeof revMeta === 'object') {
+        commitSha = normalizeGitOid(revMeta.sha);
+      }
+    } catch {
+      // Ignore optional commit hash lookup failures
+    }
   }
 
   let files = [];
@@ -776,6 +877,7 @@ async function inspectHfModel({
     private: Boolean(meta.private),
     endpoint: cleanEndpoint,
     revision: activeRev,
+    commit_sha: commitSha,
     revisions,
     files,
     total_size: files.reduce((acc, f) => acc + Number(f.size || 0), 0),
@@ -958,6 +1060,11 @@ class DownloadManager {
       source: task.source,
       endpoint: task.endpoint,
       revision: task.revision,
+      commit_sha: task.commit_sha || '',
+      cache_repo_id: task.cache_repo_id || '',
+      cache_revision: task.cache_revision || '',
+      blobs_dir: task.blobs_dir || '',
+      refs_dir: task.refs_dir || '',
       target_dir: task.target_dir,
       files: task.files,
       max_concurrent_files: task.max_concurrent_files,
@@ -988,6 +1095,65 @@ class DownloadManager {
     }
   }
 
+  _resolveFilePaths(task, f) {
+    const pointerPath = safeTargetPath(task.target_dir, f.path);
+    const blobPath =
+      task.blobs_dir && f.blob_id ? safeTargetPath(task.blobs_dir, f.blob_id) : null;
+    return { pointerPath, blobPath, downloadPath: blobPath || pointerPath };
+  }
+
+  async _linkBlobToPointer(blobPath, pointerPath) {
+    await fs.promises.mkdir(path.dirname(pointerPath), { recursive: true });
+    await fs.promises.rm(pointerPath, { force: true });
+    const relTarget = path.relative(path.dirname(pointerPath), blobPath);
+    try {
+      await fs.promises.symlink(relTarget, pointerPath, 'file');
+    } catch (err) {
+      if (
+        process.platform === 'win32' &&
+        (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'ENOSYS')
+      ) {
+        await fs.promises.rename(blobPath, pointerPath);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  async _ensureFileCached(task, f, pointerPath, blobPath) {
+    if (blobPath) {
+      await this._linkBlobToPointer(blobPath, pointerPath);
+      return;
+    }
+    if (task.blobs_dir) {
+      const blobId = f.sha256 || (await computeFileSha256(pointerPath));
+      const fallbackBlob = safeTargetPath(task.blobs_dir, blobId);
+      await fs.promises.mkdir(path.dirname(fallbackBlob), { recursive: true });
+      if (!fs.existsSync(fallbackBlob)) {
+        await fs.promises.rename(pointerPath, fallbackBlob);
+      } else {
+        await fs.promises.rm(pointerPath, { force: true });
+      }
+      await this._linkBlobToPointer(fallbackBlob, pointerPath);
+    }
+  }
+
+  async _writeCacheRef(task) {
+    if (
+      !task.refs_dir ||
+      !task.commit_sha ||
+      !task.cache_revision ||
+      task.cache_revision.toLowerCase() === task.commit_sha.toLowerCase()
+    ) {
+      return;
+    }
+    const refPath = safeTargetPath(task.refs_dir, task.cache_revision);
+    await fs.promises.mkdir(path.dirname(refPath), { recursive: true });
+    const tmpRef = `${refPath}.tmp`;
+    await fs.promises.writeFile(tmpRef, task.commit_sha, 'utf8');
+    await fs.promises.rename(tmpRef, refPath);
+  }
+
   _scanTaskDiskProgress(task) {
     if (task.status === 'cancelled') return;
     let downloaded = 0;
@@ -995,18 +1161,25 @@ class DownloadManager {
     for (const f of task.files) {
       try {
         const expected = Number(f.size || 0);
-        const finalPath = safeTargetPath(task.target_dir, f.path);
-        const mpartPath = `${finalPath}.mpart`;
-        const metaPath = `${mpartPath}.json`;
-        const partPath = `${finalPath}.part`;
-        if (fs.existsSync(finalPath)) {
-          const st = fs.statSync(finalPath);
+        const { pointerPath, blobPath, downloadPath } = this._resolveFilePaths(task, f);
+        if (fs.existsSync(pointerPath)) {
+          const st = fs.statSync(pointerPath);
+          if (expected === 0 || st.size === expected) {
+            downloaded += st.size;
+            completed += 1;
+            continue;
+          }
+        } else if (blobPath && fs.existsSync(blobPath)) {
+          const st = fs.statSync(blobPath);
           if (expected === 0 || st.size === expected) {
             downloaded += st.size;
             completed += 1;
             continue;
           }
         }
+        const mpartPath = `${downloadPath}.mpart`;
+        const metaPath = `${mpartPath}.json`;
+        const partPath = `${downloadPath}.part`;
         const meta = expected > 0 ? this._readMeta(metaPath, expected) : null;
         if (meta && fs.existsSync(mpartPath)) {
           downloaded += meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
@@ -1043,11 +1216,17 @@ class DownloadManager {
           source: String(item.source || 'huggingface'),
           endpoint: String(item.endpoint || DEFAULT_HF_ENDPOINT).replace(/\/+$/, ''),
           revision: String(item.revision || 'main'),
+          commit_sha: normalizeGitOid(item.commit_sha),
+          cache_repo_id: String(item.cache_repo_id || ''),
+          cache_revision: String(item.cache_revision || ''),
+          blobs_dir: String(item.blobs_dir || ''),
+          refs_dir: String(item.refs_dir || ''),
           target_dir: String(item.target_dir || ''),
           files: item.files.map((f) => ({
             path: String(f.path || ''),
             size: Number(f.size || 0),
             sha256: normalizeSha256(f.sha256),
+            blob_id: normalizeBlobId(f.blob_id || f.etag || f.sha256),
           })),
           token: '',
           max_concurrent_files: clampInt(item.max_concurrent_files, 1, 8, 3),
@@ -1137,6 +1316,9 @@ class DownloadManager {
     source,
     endpoint,
     revision,
+    commitSha = '',
+    cacheRepoId = '',
+    cacheRevision = '',
     files,
     downloadDir,
     token = '',
@@ -1147,14 +1329,32 @@ class DownloadManager {
       throw new Error('未选择任何要下载的文件');
     }
     const baseDir = path.resolve(expandHome(downloadDir));
-    const targetDir = path.join(baseDir, sanitizeRepoDirname(repoId));
+    const normCommit = normalizeGitOid(commitSha);
+    let targetDir;
+    let blobsDir = '';
+    let refsDir = '';
+    let repoForCache = '';
+    let revForCache = '';
+    if (normCommit) {
+      repoForCache = String(cacheRepoId || repoId).trim();
+      revForCache = String(cacheRevision || revision || 'main').trim();
+      const repoCacheDir = path.join(baseDir, hfRepoFolderName(repoForCache));
+      blobsDir = path.join(repoCacheDir, 'blobs');
+      refsDir = path.join(repoCacheDir, 'refs');
+      targetDir = path.join(repoCacheDir, 'snapshots', normCommit);
+    } else {
+      targetDir = path.join(baseDir, sanitizeRepoDirname(repoId));
+    }
     const validatedFiles = files.map((f) => {
       const fpath = String(f.path || '');
       safeTargetPath(targetDir, fpath);
+      const sha256 = normalizeSha256(f.sha256);
+      const blob_id = normCommit ? normalizeBlobId(f.blob_id || f.etag || sha256) : '';
       return {
         path: fpath,
         size: Number(f.size || 0),
-        sha256: normalizeSha256(f.sha256),
+        sha256,
+        blob_id,
       };
     });
 
@@ -1164,6 +1364,11 @@ class DownloadManager {
       source,
       endpoint: endpoint.replace(/\/+$/, ''),
       revision,
+      commit_sha: normCommit,
+      cache_repo_id: repoForCache,
+      cache_revision: revForCache,
+      blobs_dir: blobsDir,
+      refs_dir: refsDir,
       target_dir: targetDir,
       files: validatedFiles,
       token: source === 'modelscope' ? '' : token,
@@ -1588,6 +1793,10 @@ class DownloadManager {
     const targetRoot = task.target_dir;
     try {
       await fs.promises.mkdir(targetRoot, { recursive: true });
+      if (task.blobs_dir) {
+        await fs.promises.mkdir(task.blobs_dir, { recursive: true });
+        await this._writeCacheRef(task);
+      }
     } catch (err) {
       task.status = 'error';
       task.error = `无法创建下载目录: ${err.message}`;
@@ -1616,23 +1825,42 @@ class DownloadManager {
 
     for (const f of task.files) {
       const expected = Number(f.size || 0);
-      const finalPath = safeTargetPath(targetRoot, f.path);
-      const mpartPath = `${finalPath}.mpart`;
+      const { pointerPath, blobPath, downloadPath } = this._resolveFilePaths(task, f);
+      const mpartPath = `${downloadPath}.mpart`;
       const metaPath = `${mpartPath}.json`;
-      const partPath = `${finalPath}.part`;
+      const partPath = `${downloadPath}.part`;
 
-      if (fs.existsSync(finalPath)) {
-        const stat = await fs.promises.stat(finalPath);
+      if (fs.existsSync(pointerPath)) {
+        const stat = await fs.promises.stat(pointerPath);
         if (expected === 0 || stat.size === expected) {
           let intact = true;
           if (f.sha256) {
-            const actual = await computeFileSha256(finalPath);
+            const actual = await computeFileSha256(pointerPath);
             if (actual !== f.sha256) {
               intact = false;
-              await fs.promises.rm(finalPath, { force: true });
+              await fs.promises.rm(pointerPath, { force: true });
+              if (blobPath) await fs.promises.rm(blobPath, { force: true });
             }
           }
           if (intact) {
+            fileBytesMap.set(f.path, stat.size);
+            completedFiles += 1;
+            continue;
+          }
+        }
+      } else if (blobPath && fs.existsSync(blobPath)) {
+        const stat = await fs.promises.stat(blobPath);
+        if (expected === 0 || stat.size === expected) {
+          let intact = true;
+          if (f.sha256) {
+            const actual = await computeFileSha256(blobPath);
+            if (actual !== f.sha256) {
+              intact = false;
+              await fs.promises.rm(blobPath, { force: true });
+            }
+          }
+          if (intact) {
+            await this._linkBlobToPointer(blobPath, pointerPath);
             fileBytesMap.set(f.path, stat.size);
             completedFiles += 1;
             continue;
@@ -1696,6 +1924,7 @@ class DownloadManager {
 
     try {
       const queue = [...pendingFiles];
+      const inFlightBlobs = new Map();
       let firstError = null;
 
       const worker = async () => {
@@ -1704,49 +1933,104 @@ class DownloadManager {
           if (!f) break;
 
           const expected = Number(f.size || 0);
-          const finalPath = safeTargetPath(targetRoot, f.path);
-          const partPath = `${finalPath}.part`;
-          await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
-
-          const url = DownloadManager.buildFileUrl(
-            task.source,
-            task.endpoint,
-            task.repo_id,
-            task.revision,
-            f.path
-          );
+          const { pointerPath, blobPath, downloadPath } = this._resolveFilePaths(task, f);
+          const partPath = `${downloadPath}.part`;
 
           try {
-            let handled = false;
-            if (task.threads_per_file > 1 && expected >= this.multipartMinBytes) {
-              const probe = await this._probeRangeSupport(task, url);
+            const existing = blobPath ? inFlightBlobs.get(blobPath) : null;
+            if (existing) {
+              await existing.promise;
               if (task.pauseRequested || task.cancelRequested) break;
-              if (probe.supportsRange && probe.totalSize === expected) {
-                handled = await this._downloadFileMultipart(
-                  task,
-                  f,
-                  url,
-                  finalPath,
-                  expected,
-                  (delta) => addDeltaBytes(f.path, delta),
-                  resetFileBytes
-                );
+              if (fs.existsSync(blobPath)) {
+                await this._linkBlobToPointer(blobPath, pointerPath);
+              } else if (fs.existsSync(existing.pointerPath)) {
+                await fs.promises.mkdir(path.dirname(pointerPath), { recursive: true });
+                await fs.promises.rm(pointerPath, { force: true });
+                await fs.promises.copyFile(existing.pointerPath, pointerPath);
+              } else {
+                throw new Error(`共享缓存文件缺失: ${f.path}`);
+              }
+              const doneSize = expected > 0 ? expected : (await fs.promises.stat(pointerPath)).size;
+              resetFileBytes(f.path, doneSize);
+              task.completed_files += 1;
+              this._emit(true);
+              continue;
+            }
+
+            if (blobPath && fs.existsSync(blobPath)) {
+              const st = await fs.promises.stat(blobPath);
+              if (expected === 0 || st.size === expected) {
+                let intact = true;
+                if (f.sha256) {
+                  const actual = await computeFileSha256(blobPath);
+                  if (actual !== f.sha256) {
+                    intact = false;
+                    await fs.promises.rm(blobPath, { force: true });
+                  }
+                }
+                if (intact) {
+                  await this._linkBlobToPointer(blobPath, pointerPath);
+                  resetFileBytes(f.path, st.size);
+                  task.completed_files += 1;
+                  this._emit(true);
+                  continue;
+                }
               }
             }
 
-            if (!handled && !task.pauseRequested && !task.cancelRequested) {
-              await this._downloadFileSingle(
-                task,
-                f,
-                url,
-                finalPath,
-                partPath,
-                expected,
-                resetFileBytes
-              );
+            await fs.promises.mkdir(path.dirname(downloadPath), { recursive: true });
+            const url = DownloadManager.buildFileUrl(
+              task.source,
+              task.endpoint,
+              task.repo_id,
+              task.revision,
+              f.path
+            );
+
+            const runDownload = async () => {
+              let handled = false;
+              if (task.threads_per_file > 1 && expected >= this.multipartMinBytes) {
+                const probe = await this._probeRangeSupport(task, url);
+                if (task.pauseRequested || task.cancelRequested) return;
+                if (probe.supportsRange && probe.totalSize === expected) {
+                  handled = await this._downloadFileMultipart(
+                    task,
+                    f,
+                    url,
+                    downloadPath,
+                    expected,
+                    (delta) => addDeltaBytes(f.path, delta),
+                    resetFileBytes
+                  );
+                }
+              }
+
+              if (!handled && !task.pauseRequested && !task.cancelRequested) {
+                await this._downloadFileSingle(
+                  task,
+                  f,
+                  url,
+                  downloadPath,
+                  partPath,
+                  expected,
+                  resetFileBytes
+                );
+              }
+            };
+
+            const dlPromise = runDownload();
+            if (blobPath) {
+              inFlightBlobs.set(blobPath, { promise: dlPromise, pointerPath });
+            }
+            try {
+              await dlPromise;
+            } finally {
+              if (blobPath) inFlightBlobs.delete(blobPath);
             }
 
             if (task.pauseRequested || task.cancelRequested) break;
+
+            await this._ensureFileCached(task, f, pointerPath, blobPath);
 
             task.activeFiles.delete(f.path);
             task.completed_files += 1;
@@ -1810,15 +2094,17 @@ class DownloadManager {
   async _cleanupParts(task) {
     for (const f of task.files) {
       try {
-        const finalPath = safeTargetPath(task.target_dir, f.path);
-        for (const p of [
-          `${finalPath}.mpart`,
-          `${finalPath}.mpart.json`,
-          `${finalPath}.mpart.json.tmp`,
-          `${finalPath}.part`,
-          `${finalPath}.part.meta.json`,
-        ]) {
-          await fs.promises.rm(p, { force: true });
+        const { pointerPath, downloadPath } = this._resolveFilePaths(task, f);
+        for (const basePath of new Set([downloadPath, pointerPath])) {
+          for (const p of [
+            `${basePath}.mpart`,
+            `${basePath}.mpart.json`,
+            `${basePath}.mpart.json.tmp`,
+            `${basePath}.part`,
+            `${basePath}.part.meta.json`,
+          ]) {
+            await fs.promises.rm(p, { force: true });
+          }
         }
       } catch {
         // Ignore cleanup errors
@@ -2615,6 +2901,8 @@ module.exports = {
   fetchModelscopeFiles,
   safeTargetPath,
   sanitizeRepoDirname,
+  getDefaultHfCacheDir,
+  hfRepoFolderName,
   computeFileSha256,
   compareSemver,
   parseSha256Sums,

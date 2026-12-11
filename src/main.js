@@ -18,6 +18,7 @@ const {
   detectHardware,
   downloadUpdateAsset,
   fetchModelscopeFiles,
+  getDefaultHfCacheDir,
   inspectHfModel,
   parseHfInput,
 } = require('./core');
@@ -125,7 +126,7 @@ function registerIpc() {
     const cfg = configStore.getInternal();
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择默认下载目录',
-      defaultPath: cfg.download_dir,
+      defaultPath: fs.existsSync(cfg.download_dir) ? cfg.download_dir : os.homedir(),
       properties: ['openDirectory', 'createDirectory'],
     });
     if (res.canceled || !res.filePaths.length) {
@@ -138,9 +139,21 @@ function registerIpc() {
     const cfg = configStore.getInternal();
     const root = path.resolve(cfg.download_dir);
     const dest = path.resolve(targetPath || root);
-    const rel = path.relative(root, dest);
-    if (dest !== root && (rel.startsWith('..') || path.isAbsolute(rel))) {
-      throw new Error('只能打开配置的下载目录及其子目录');
+    const allowedRoots = [root];
+    if (downloadManager) {
+      for (const t of downloadManager.listTasks()) {
+        if (t && t.target_dir) allowedRoots.push(path.resolve(t.target_dir));
+      }
+    }
+    const isAllowed = allowedRoots.some((base) => {
+      const rel = path.relative(base, dest);
+      return dest === base || (rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    if (!isAllowed) {
+      throw new Error('只能打开配置的下载目录或历史任务目录');
+    }
+    if (!targetPath) {
+      fs.mkdirSync(dest, { recursive: true });
     }
     const errMsg = await shell.openPath(dest);
     if (errMsg) throw new Error(errMsg);
@@ -192,26 +205,32 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('download:start', (_event, { repoId, source, revision, files }) => {
-    const cfg = configStore.getInternal();
-    let endpoint = DEFAULT_HF_ENDPOINT;
-    if (source === 'modelscope') {
-      endpoint = DEFAULT_MODELSCOPE_BASE;
-    } else if (source === 'hf-mirror') {
-      endpoint = cfg.hf_mirror_url;
+  ipcMain.handle(
+    'download:start',
+    (_event, { repoId, source, revision, commitSha = '', cacheRepoId = '', cacheRevision = '', files }) => {
+      const cfg = configStore.getInternal();
+      let endpoint = DEFAULT_HF_ENDPOINT;
+      if (source === 'modelscope') {
+        endpoint = DEFAULT_MODELSCOPE_BASE;
+      } else if (source === 'hf-mirror') {
+        endpoint = cfg.hf_mirror_url;
+      }
+      return downloadManager.startDownload({
+        repoId,
+        source,
+        endpoint,
+        revision,
+        commitSha,
+        cacheRepoId,
+        cacheRevision,
+        files,
+        downloadDir: cfg.download_dir,
+        token: cfg.hf_token,
+        maxConcurrentFiles: cfg.max_concurrent_files,
+        threadsPerFile: cfg.threads_per_file,
+      });
     }
-    return downloadManager.startDownload({
-      repoId,
-      source,
-      endpoint,
-      revision,
-      files,
-      downloadDir: cfg.download_dir,
-      token: cfg.hf_token,
-      maxConcurrentFiles: cfg.max_concurrent_files,
-      threadsPerFile: cfg.threads_per_file,
-    });
-  });
+  );
 
   ipcMain.handle('download:list', () => downloadManager.listTasks());
   ipcMain.handle('download:pause', (_event, taskId) => downloadManager.pause(taskId));
@@ -353,8 +372,9 @@ function registerIpc() {
 app.whenReady().then(() => {
   const cfgPath = path.join(app.getPath('userData'), 'config.json');
   const tasksPath = path.join(app.getPath('userData'), 'tasks.json');
-  const defaultDlDir = path.join(app.getPath('downloads'), 'hf_models');
-  configStore = new ConfigStore(cfgPath, defaultDlDir);
+  const defaultDlDir = getDefaultHfCacheDir();
+  const legacyDlDir = path.join(app.getPath('downloads'), 'hf_models');
+  configStore = new ConfigStore(cfgPath, defaultDlDir, [legacyDlDir]);
   downloadManager = new DownloadManager({
     storePath: tasksPath,
     onChange: (tasks) => {

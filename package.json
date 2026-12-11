@@ -1,6 +1,6 @@
 {
   "name": "hf-model-downloader",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Cross-platform HuggingFace & ModelScope model downloader desktop app",
   "author": "heventure",
   "license": "MIT",

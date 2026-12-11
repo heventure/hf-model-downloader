@@ -21,6 +21,8 @@ const {
   downloadUpdateAsset,
   extractCardVersions,
   fetchModelscopeFiles,
+  getDefaultHfCacheDir,
+  hfRepoFolderName,
   inspectHfModel,
   parseHfInput,
   parseSha256Sums,
@@ -31,11 +33,22 @@ const {
 function startMockServers() {
   const weightsBlob = Buffer.from('0123456789ABCDEF'.repeat(4096));
   const msBlob = Buffer.from('MODELSCOPE_DATA_'.repeat(200));
+  const commitSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+  const v1CommitSha = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890';
+  const cfgOid = '1111111111111111111111111111111111111111';
+  const vocabOid = '2222222222222222222222222222222222222222';
+  const dupOid = '3333333333333333333333333333333333333333';
   const state = {
     cdnBase: '',
+    commitSha,
+    v1CommitSha,
+    cfgOid,
+    vocabOid,
+    dupOid,
     receivedAuthOnHf: [],
     receivedAuthOnCdn: [],
     rangeRequests: [],
+    hfHits: new Map(),
     inFlight: 0,
     peakInFlight: 0,
     flakyDropped: false,
@@ -138,6 +151,7 @@ function startMockServers() {
     const parsed = new URL(req.url, 'http://127.0.0.1');
     const p = parsed.pathname;
     state.receivedAuthOnHf.push(req.headers.authorization || null);
+    state.hfHits.set(p, (state.hfHits.get(p) || 0) + 1);
 
     const sendJson = (code, obj) => {
       const buf = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -152,6 +166,7 @@ function startMockServers() {
       sendJson(200, {
         id: 'Qwen/Qwen2.5-7B',
         author: 'Qwen',
+        sha: commitSha,
         downloads: 12345,
         likes: 678,
         pipeline_tag: 'text-generation',
@@ -163,18 +178,19 @@ function startMockServers() {
 
     if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B/refs') {
       sendJson(200, {
-        branches: [{ name: 'main' }],
-        tags: [{ name: 'v1.0' }],
+        branches: [{ name: 'main', targetCommit: commitSha }],
+        tags: [{ name: 'v1.0', targetCommit: v1CommitSha }],
       });
       return;
     }
 
     if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B/tree/main') {
       sendJson(200, [
-        { type: 'file', path: 'config.json', size: 21 },
+        { type: 'file', path: 'config.json', size: 21, oid: cfgOid },
         {
           type: 'file',
           path: 'model-Q4_K_M.gguf',
+          oid: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
           lfs: { size: state.weightsBlob.length, oid: state.weightsSha256 },
         },
         { type: 'directory', path: 'tokenizer' },
@@ -183,7 +199,7 @@ function startMockServers() {
     }
 
     if (req.method === 'GET' && p === '/api/models/Qwen/Qwen2.5-7B/tree/main/tokenizer') {
-      sendJson(200, [{ type: 'file', path: 'tokenizer/vocab.txt', size: 11 }]);
+      sendJson(200, [{ type: 'file', path: 'tokenizer/vocab.txt', size: 11, oid: vocabOid }]);
       return;
     }
 
@@ -217,6 +233,20 @@ function startMockServers() {
     if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/model-Q4_K_M.gguf') {
       res.writeHead(302, { Location: `${state.cdnBase}/lfs/model.gguf` });
       res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/Parallel/resolve/main/dup1.txt') {
+      const buf = Buffer.from('DUPLICATE_CONTENT');
+      res.writeHead(200, { 'Content-Length': String(buf.length) });
+      setTimeout(() => res.end(buf), 30);
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/Parallel/resolve/main/dup2.txt') {
+      const buf = Buffer.from('DUPLICATE_CONTENT');
+      res.writeHead(200, { 'Content-Length': String(buf.length) });
+      res.end(buf);
       return;
     }
 
@@ -1028,6 +1058,221 @@ test('updater: compareSemver, parseSha256Sums, selectReleaseAsset, checkForUpdat
     assert.equal(fs.existsSync(`${badDest}.part`), false);
   } finally {
     if (srv) srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hf CLI default cache dir, ConfigStore migration, and hf_cache layout', async () => {
+  const fakeHome = path.join(os.tmpdir(), 'hf-fake-home');
+  assert.equal(
+    getDefaultHfCacheDir({}, fakeHome),
+    path.resolve(fakeHome, '.cache', 'huggingface', 'hub')
+  );
+  assert.equal(
+    getDefaultHfCacheDir({ XDG_CACHE_HOME: '/tmp/xdg' }, fakeHome),
+    path.resolve('/tmp/xdg', 'huggingface', 'hub')
+  );
+  assert.equal(
+    getDefaultHfCacheDir({ XDG_CACHE_HOME: '/tmp/xdg', HF_HOME: '/tmp/hfhome' }, fakeHome),
+    path.resolve('/tmp/hfhome', 'hub')
+  );
+  assert.equal(
+    getDefaultHfCacheDir(
+      { HF_HOME: '/tmp/hfhome', HUGGINGFACE_HUB_CACHE: '/tmp/legacy-hub' },
+      fakeHome
+    ),
+    path.resolve('/tmp/legacy-hub')
+  );
+  assert.equal(
+    getDefaultHfCacheDir(
+      { HUGGINGFACE_HUB_CACHE: '/tmp/legacy-hub', HF_HUB_CACHE: '/tmp/direct-hub' },
+      fakeHome
+    ),
+    path.resolve('/tmp/direct-hub')
+  );
+
+  assert.equal(hfRepoFolderName('Qwen/Qwen2.5-7B'), 'models--Qwen--Qwen2.5-7B');
+  assert.equal(hfRepoFolderName('gpt2'), 'models--gpt2');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-cache-'));
+  const { state, hubBase, cdnSrv, hubSrv } = await startMockServers();
+  try {
+    // ConfigStore migration from legacy Downloads/hf_models vs custom dir preservation
+    const legacyDir = path.join(tmp, 'Downloads', 'hf_models');
+    const newDefaultDir = path.join(tmp, '.cache', 'huggingface', 'hub');
+    const cfgLegacyPath = path.join(tmp, 'cfg-legacy.json');
+    fs.writeFileSync(
+      cfgLegacyPath,
+      JSON.stringify({ download_dir: legacyDir, hf_token: 'hf_keep' }),
+      'utf8'
+    );
+    const migratedStore = new ConfigStore(cfgLegacyPath, newDefaultDir, [legacyDir]);
+    assert.equal(migratedStore.publicDict().download_dir, path.resolve(newDefaultDir));
+    assert.equal(migratedStore.publicDict().default_download_dir, path.resolve(newDefaultDir));
+    assert.equal(migratedStore.getInternal().hf_token, 'hf_keep');
+    const savedMigrated = JSON.parse(fs.readFileSync(cfgLegacyPath, 'utf8'));
+    assert.equal(savedMigrated.config_version, 2);
+    assert.equal(savedMigrated.download_dir, path.resolve(newDefaultDir));
+
+    const customDir = path.join(tmp, 'my-custom-models');
+    const cfgCustomPath = path.join(tmp, 'cfg-custom.json');
+    fs.writeFileSync(cfgCustomPath, JSON.stringify({ download_dir: customDir }), 'utf8');
+    const preservedStore = new ConfigStore(cfgCustomPath, newDefaultDir, [legacyDir]);
+    assert.equal(preservedStore.publicDict().download_dir, path.resolve(customDir));
+
+    // inspectHfModel returns commit_sha and per-file etag
+    const info = await inspectHfModel({
+      repoId: 'Qwen/Qwen2.5-7B',
+      endpoint: hubBase,
+    });
+    assert.equal(info.commit_sha, state.commitSha);
+    const byPath = new Map(info.files.map((f) => [f.path, f]));
+    assert.equal(byPath.get('config.json').etag, state.cfgOid);
+    assert.equal(byPath.get('tokenizer/vocab.txt').etag, state.vocabOid);
+    assert.equal(byPath.get('model-Q4_K_M.gguf').etag, state.weightsSha256);
+
+    const waitStatus = async (mgr, id, targets) => {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const cur = mgr.listTasks().find((t) => t.id === id);
+        if (cur && targets.includes(cur.status)) return cur;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${targets.join('/')}`);
+    };
+
+    // Full hf_cache download: models--Qwen--Qwen2.5-7B/{blobs,refs,snapshots/<commitSha>}
+    const cacheRoot = path.join(tmp, 'hf-hub');
+    const storePath = path.join(tmp, 'tasks.json');
+    const mgr = new DownloadManager({ storePath, multipartMinBytes: 4096 });
+    const t1 = mgr.startDownload({
+      repoId: 'Qwen/Qwen2.5-7B',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      commitSha: info.commit_sha,
+      files: info.files,
+      downloadDir: cacheRoot,
+    });
+    const d1 = await waitStatus(mgr, t1.id, ['completed', 'error']);
+    assert.equal(d1.status, 'completed', d1.error);
+
+    const repoDir = path.join(cacheRoot, 'models--Qwen--Qwen2.5-7B');
+    const snapDir = path.join(repoDir, 'snapshots', state.commitSha);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'refs', 'main'), 'utf8'), state.commitSha);
+
+    const cfgPtr = path.join(snapDir, 'config.json');
+    const vocabPtr = path.join(snapDir, 'tokenizer', 'vocab.txt');
+    const ggufPtr = path.join(snapDir, 'model-Q4_K_M.gguf');
+    assert.equal(fs.readFileSync(cfgPtr, 'utf8'), '{"model_type":"qwen"}');
+    assert.equal(fs.readFileSync(vocabPtr, 'utf8'), 'hello\nworld');
+    assert.deepEqual(fs.readFileSync(ggufPtr), state.weightsBlob);
+
+    if (process.platform !== 'win32') {
+      assert.equal(fs.lstatSync(cfgPtr).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(cfgPtr), path.join('..', '..', 'blobs', state.cfgOid));
+      assert.equal(
+        fs.readlinkSync(vocabPtr),
+        path.join('..', '..', '..', 'blobs', state.vocabOid)
+      );
+      assert.equal(fs.readlinkSync(ggufPtr), path.join('..', '..', 'blobs', state.weightsSha256));
+    }
+
+    // Second revision reusing identical blob hits cache without re-downloading
+    const hitsBefore = state.hfHits.get('/Qwen/Qwen2.5-7B/resolve/main/config.json') || 0;
+    const t2 = mgr.startDownload({
+      repoId: 'Qwen/Qwen2.5-7B',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'v1.0',
+      commitSha: state.v1CommitSha,
+      cacheRevision: 'v1.0',
+      files: [byPath.get('config.json')],
+      downloadDir: cacheRoot,
+    });
+    const d2 = await waitStatus(mgr, t2.id, ['completed', 'error']);
+    assert.equal(d2.status, 'completed', d2.error);
+    assert.equal(state.hfHits.get('/Qwen/Qwen2.5-7B/resolve/main/config.json') || 0, hitsBefore);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'refs', 'v1.0'), 'utf8'), state.v1CommitSha);
+    assert.equal(
+      fs.readFileSync(path.join(repoDir, 'snapshots', state.v1CommitSha, 'config.json'), 'utf8'),
+      '{"model_type":"qwen"}'
+    );
+
+    // Corrupted blob is detected via SHA-256 and repaired cleanly
+    const ggufBlob = path.join(repoDir, 'blobs', state.weightsSha256);
+    if (fs.existsSync(ggufBlob)) {
+      fs.writeFileSync(ggufBlob, Buffer.alloc(state.weightsBlob.length, 0));
+    } else {
+      fs.writeFileSync(ggufPtr, Buffer.alloc(state.weightsBlob.length, 0));
+    }
+    const tRepair = mgr.startDownload({
+      repoId: 'Qwen/Qwen2.5-7B',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      commitSha: state.commitSha,
+      files: [byPath.get('model-Q4_K_M.gguf')],
+      downloadDir: cacheRoot,
+    });
+    const dRepair = await waitStatus(mgr, tRepair.id, ['completed', 'error']);
+    assert.equal(dRepair.status, 'completed', dRepair.error);
+    assert.equal(await computeFileSha256(ggufPtr), state.weightsSha256);
+
+    // Concurrent duplicate etag files in same task do not collide
+    const tDup = mgr.startDownload({
+      repoId: 'Qwen/Parallel',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      commitSha: state.commitSha,
+      files: [
+        { path: 'dup1.txt', size: 17, etag: state.dupOid },
+        { path: 'dup2.txt', size: 17, etag: state.dupOid },
+      ],
+      downloadDir: cacheRoot,
+      maxConcurrentFiles: 2,
+      threadsPerFile: 1,
+    });
+    const dDup = await waitStatus(mgr, tDup.id, ['completed', 'error']);
+    assert.equal(dDup.status, 'completed', dDup.error);
+    const dupSnap = path.join(cacheRoot, 'models--Qwen--Parallel', 'snapshots', state.commitSha);
+    assert.equal(fs.readFileSync(path.join(dupSnap, 'dup1.txt'), 'utf8'), 'DUPLICATE_CONTENT');
+    assert.equal(fs.readFileSync(path.join(dupSnap, 'dup2.txt'), 'utf8'), 'DUPLICATE_CONTENT');
+
+    // Pause / resume across DownloadManager restart preserves hf_cache paths
+    const slowSize = state.weightsBlob.length;
+    const tSlow = mgr.startDownload({
+      repoId: 'Qwen/Parallel',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      commitSha: state.commitSha,
+      files: [{ path: 'slow.bin', size: slowSize, sha256: state.weightsSha256, etag: state.weightsSha256 }],
+      downloadDir: cacheRoot,
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    mgr.shutdown();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const mgr2 = new DownloadManager({ storePath, multipartMinBytes: 4096 });
+    const reloaded = mgr2.listTasks().find((t) => t.id === tSlow.id);
+    assert.ok(reloaded);
+    assert.equal(reloaded.status, 'paused');
+    mgr2.resume(tSlow.id);
+    const dSlow = await waitStatus(mgr2, tSlow.id, ['completed', 'error']);
+    assert.equal(dSlow.status, 'completed', dSlow.error);
+    assert.equal(
+      await computeFileSha256(
+        path.join(cacheRoot, 'models--Qwen--Parallel', 'snapshots', state.commitSha, 'slow.bin')
+      ),
+      state.weightsSha256
+    );
+  } finally {
+    cdnSrv.close();
+    hubSrv.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

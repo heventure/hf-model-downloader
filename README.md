@@ -29,6 +29,9 @@
 - **多线程分片 + 多文件并行下载引擎**
   - 支持配置**并行下载文件数 (1–8)** 与**单文件下载线程数 (1–16)**，大文件自动探测 HTTP `Range` 并分片并发写入。
   - 基于 `.part` 与 `.part.meta.json` 实现可靠断点续传；任务历史自动持久化至本地，应用重启或升级版本后自动恢复未完成任务为暂停状态，一键继续下载。
+- **原生平替 `hf` CLI（默认缓存目录与结构对齐）**
+  - 默认下载目录对齐 `hf` CLI / `huggingface_hub` 规范（`~/.cache/huggingface/hub`，Windows 为 `%USERPROFILE%\.cache\huggingface\hub`），自动识别 `HF_HUB_CACHE`、`HF_HOME` 与 `XDG_CACHE_HOME` 环境变量。
+  - 下载后按 `models--<owner>--<repo>/{blobs,refs,snapshots/<commit_sha>}` 缓存结构落盘，直接兼容 `hf` CLI、`transformers`、`vllm`、`mlx-lm` 等本地加载而无需重复下载。
 - **渐进式披露桌面界面**
   - 固定顶部栏与深/浅色模式自适应，默认只呈现核心输入，按需展开硬件适配、自定义文件过滤与 Model Card 详情。
   - 支持配置 `hf_token`（私有 / Gated 模型），跨域名重定向时自动剥离 `Authorization` 请求头，安全不泄露凭证。
