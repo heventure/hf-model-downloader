@@ -433,6 +433,32 @@
       color: var(--text-muted);
       margin-top: 8px;
     }
+    .adapter-companion,
+    .adapter-cli {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .adapter-companion-info {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .adapter-cli code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      word-break: break-all;
+    }
 
     select.input-sm {
       padding: 7px 10px;
@@ -1225,7 +1251,12 @@
       }
       block.classList.remove('hidden');
 
-      const familyTitle = ad.family === 'basalt' ? 'Basalt 硬件适配' : 'Strata 硬件适配';
+      const familyTitle =
+        ad.family === 'basalt'
+          ? 'Basalt 硬件适配'
+          : ad.family === 'splash'
+            ? 'Splash 硬件适配'
+            : 'Strata 硬件适配';
       const badgeCls = ad.compatible ? 'pill active-blue' : 'pill warn';
       const hwSummary = state.hardware?.summary ? `当前设备：${state.hardware.summary}` : '';
 
@@ -1288,7 +1319,94 @@
         html += `<div class="adapter-foot">已自动包含 ${reqCount} 个必需支持文件（${fmtBytes(reqBytes)}），可在下方“自定义文件列表”中手动调整。</div>`;
       }
 
+      if (ad.companion_repo) {
+        const comp = ad.companion_repo;
+        const actions =
+          comp.kind === 'replacement'
+            ? `<button id="inspectCompanionBtn" class="btn btn-sm btn-primary" type="button">切换到推荐仓库</button>`
+            : `<div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button id="downloadCompanionBtn" class="btn btn-sm btn-primary" type="button">一键下载草稿模型</button>
+                <button id="inspectCompanionBtn" class="btn btn-sm" type="button">查看仓库</button>
+              </div>`;
+        html += `
+          <div class="adapter-companion">
+            <div class="adapter-companion-info">
+              <div><strong>${esc(comp.label)}</strong>：<code>${esc(comp.repo_id)}</code></div>
+              <div style="color:var(--text-muted); font-size:11px;">${esc(comp.desc || '')}</div>
+            </div>
+            ${actions}
+          </div>`;
+      }
+
+      let splashCmd = '';
+      if (ad.family === 'splash' && ad.cli_mode) {
+        if (ad.cli_mode === 'gguf') {
+          const quant = state.adapterChoices.main;
+          const extrasGroup = (ad.groups || []).find((g) => g.id === 'extras');
+          const hasVisionOpt = Boolean(extrasGroup && extrasGroup.options.some((o) => o.id === 'vision'));
+          const visionChecked = Boolean(state.adapterChoices.extras && state.adapterChoices.extras.has('vision'));
+          splashCmd = `splash serve --model ${state.activeRepoId}${quant ? ':' + quant : ''}${
+            hasVisionOpt && !visionChecked ? ' --language-only' : ''
+          }`;
+        } else {
+          splashCmd = `splash serve --model ${state.activeRepoId}`;
+        }
+        html += `
+          <div class="adapter-cli">
+            <div><span style="color:var(--text-muted); margin-right:6px;">启动命令</span><code>${esc(splashCmd)}</code></div>
+            <button id="copySplashCmdBtn" class="btn btn-sm" type="button">复制命令</button>
+          </div>`;
+      }
+
       block.innerHTML = html;
+
+      const copySplashBtn = $('copySplashCmdBtn');
+      if (copySplashBtn && splashCmd) {
+        copySplashBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(splashCmd);
+            showToast('已复制 splash 启动命令');
+          } catch {
+            showToast('复制失败，请手动选中命令复制');
+          }
+        };
+      }
+
+      const inspectCompBtn = $('inspectCompanionBtn');
+      if (inspectCompBtn && ad.companion_repo) {
+        inspectCompBtn.onclick = () => {
+          $('repoInput').value = ad.companion_repo.repo_id;
+          inspectModel(ad.companion_repo.repo_id);
+        };
+      }
+
+      const dlCompBtn = $('downloadCompanionBtn');
+      if (dlCompBtn && ad.companion_repo) {
+        dlCompBtn.onclick = async () => {
+          dlCompBtn.disabled = true;
+          dlCompBtn.textContent = '准备中...';
+          try {
+            const d = await window.hfApi.inspectModel({ input: ad.companion_repo.repo_id });
+            await window.hfApi.startDownload({
+              repoId: d.repo_id,
+              source: d.source || 'huggingface',
+              revision: d.revision || 'main',
+              commitSha: d.commit_sha || '',
+              cacheRepoId: d.repo_id,
+              cacheRevision: d.revision || 'main',
+              files: d.files || [],
+            });
+            showToast('已添加 DFlash2 草稿模型到下载队列');
+            state.tasks = await window.hfApi.listTasks();
+            renderTasks();
+          } catch (err) {
+            showToast('添加草稿模型失败: ' + cleanErr(err));
+          } finally {
+            dlCompBtn.disabled = false;
+            dlCompBtn.textContent = '一键下载草稿模型';
+          }
+        };
+      }
 
       const resetBtn = $('resetAdapterBtn');
       if (resetBtn) {
@@ -1365,7 +1483,11 @@
 
       const pBlock = $('presetsBlock');
       const pList = $('presetsList');
-      if (state.presets && state.presets.length > 0) {
+      if (
+        state.presets &&
+        state.presets.length > 0 &&
+        !(state.adaptation && state.adaptation.groups && state.adaptation.groups.length > 0)
+      ) {
         pBlock.classList.remove('hidden');
         const allChip = `
           <button type="button" class="chip ${state.selectedPresetId === '__all__' ? 'selected' : ''}" data-preset="__all__">

@@ -1276,3 +1276,145 @@ test('hf CLI default cache dir, ConfigStore migration, and hf_cache layout', asy
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Splash (macOS) hardware-aware adaptation, card suffixes, and DFlash2 companion', () => {
+  // Card suffix handling for -Splash / -Splash-4bit
+  assert.deepEqual(
+    extractCardVersions(
+      '[`4bit`](https://huggingface.co/Duckets/Qwen4-35B-A3B-Splash-4bit) ' +
+        '[`Splash`](https://huggingface.co/incoai/Qwen3.6-35B-A3B-Splash)',
+      'nokeepai/Qwen4-35B-A3B-Unbound'
+    ),
+    [
+      { repo_id: 'Duckets/Qwen4-35B-A3B-Splash-4bit', label: '4bit' },
+      { repo_id: 'incoai/Qwen3.6-35B-A3B-Splash', label: 'Splash' },
+    ]
+  );
+
+  const splashGgufFiles = [
+    { path: '.gitattributes', size: 2000 },
+    { path: 'README.md', size: 12000 },
+    { path: 'LICENSE', size: 11544 },
+    { path: 'UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf', size: 11e9 },
+    { path: 'UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf', size: 8e9 },
+    { path: 'UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf', size: 20e9 },
+    { path: 'UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf', size: 11e9 },
+    { path: 'UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf', size: 40e9 },
+    { path: 'UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf', size: 22e9 },
+    { path: 'BF16/Qwen4-35B-A3B-BF16-00001-of-00001.gguf', size: 70e9 },
+    { path: 'MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf', size: 431e6 },
+    { path: 'engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file', size: 11e9 },
+    { path: 'imatrix_unsloth.gguf_file', size: 389e6 },
+    { path: 'mmproj-F16.gguf', size: 899e6 },
+    { path: 'mmproj-BF16.gguf', size: 902e6 },
+  ];
+
+  const m4Max48 = {
+    is_apple_silicon: true,
+    apple_silicon_gen: 4,
+    unified_memory: true,
+    ram_gb: 48,
+    gpu_vendor: 'apple',
+    gpu_name: 'Apple M4 Max',
+    summary: 'Apple M4 Max · 48 GB 统一内存',
+  };
+  const sp48 = analyzeModelAdaptation('unsloth/Qwen4-35B-A3B-GGUF', splashGgufFiles, m4Max48);
+  assert.equal(sp48.family, 'splash');
+  assert.equal(sp48.compatible, true);
+  assert.equal(sp48.warning, null);
+  assert.equal(sp48.cli_mode, 'gguf');
+  assert.equal(sp48.groups.find((g) => g.id === 'main').recommendedId, 'UD-Q4_K_M');
+  assert.ok(sp48.recommended_files.includes('UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'));
+  assert.ok(sp48.recommended_files.includes('mmproj-BF16.gguf'));
+  assert.ok(!sp48.recommended_files.includes('mmproj-F16.gguf'));
+  assert.ok(!sp48.recommended_files.includes('MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf'));
+  assert.ok(!sp48.recommended_files.includes('engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file'));
+  assert.ok(!sp48.recommended_files.includes('imatrix_unsloth.gguf_file'));
+  assert.equal(sp48.companion_repo.kind, 'draft');
+  assert.equal(sp48.companion_repo.repo_id, 'incoai/Qwen4-35B-A3B-DFlash2');
+
+  const m4_24 = { ...m4Max48, ram_gb: 24, gpu_name: 'Apple M4', summary: 'Apple M4 · 24 GB 统一内存' };
+  const sp24 = analyzeModelAdaptation('unsloth/Qwen4-35B-A3B-GGUF', splashGgufFiles, m4_24);
+  assert.equal(sp24.compatible, true);
+  assert.equal(sp24.groups.find((g) => g.id === 'main').recommendedId, 'UD-IQ2_XXS');
+
+  const m2_32 = {
+    ...m4Max48,
+    apple_silicon_gen: 2,
+    ram_gb: 32,
+    gpu_name: 'Apple M2 Max',
+    summary: 'Apple M2 Max · 32 GB 统一内存',
+  };
+  const spM2 = analyzeModelAdaptation('unsloth/Qwen4-35B-A3B-GGUF', splashGgufFiles, m2_32);
+  assert.equal(spM2.compatible, false);
+  assert.ok(spM2.warning.includes('M3'));
+
+  const win4090 = {
+    is_apple_silicon: false,
+    apple_silicon_gen: null,
+    unified_memory: false,
+    ram_gb: 32,
+    vram_gb: 24,
+    gpu_vendor: 'nvidia',
+    gpu_name: 'NVIDIA GeForce RTX 4090',
+    summary: 'NVIDIA GeForce RTX 4090 (24 GB VRAM) · 32 GB 内存',
+  };
+  const spWin = analyzeModelAdaptation('unsloth/Qwen4-35B-A3B-GGUF', splashGgufFiles, win4090);
+  assert.equal(spWin.compatible, false);
+  assert.ok(spWin.warning.includes('Apple Silicon'));
+  assert.equal(spWin.groups.find((g) => g.id === 'main').recommendedId, 'UD-Q4_K_M');
+
+  // Splash MLX & splash-prep.json repos
+  const mlxFiles = [
+    { path: 'config.json', size: 4000 },
+    { path: 'model-00001-of-00007.safetensors', size: 22e9 },
+    { path: 'tokenizer.json', size: 13e6 },
+  ];
+  const spMlx = analyzeModelAdaptation('mlx-community/Qwen4-35B-A3B-4bit', mlxFiles, m4Max48);
+  assert.equal(spMlx.family, 'splash');
+  assert.equal(spMlx.compatible, true);
+  assert.equal(spMlx.cli_mode, 'mlx');
+  assert.equal(spMlx.companion_repo.repo_id, 'incoai/Qwen4-35B-A3B-DFlash2');
+
+  const prepFiles = [...mlxFiles, { path: 'splash-prep.json', size: 2336 }];
+  const spPrep = analyzeModelAdaptation('Duckets/Qwen4-35B-A3B-Splash-4bit', prepFiles, m4Max48);
+  assert.equal(spPrep.family, 'splash');
+  assert.equal(spPrep.cli_mode, 'mlx');
+  assert.equal(spPrep.companion_repo.repo_id, 'incoai/Qwen4-35B-A3B-DFlash2');
+
+  // Legacy Splash manifest.json prebuilt package
+  const legacyPkgFiles = [
+    { path: 'manifest.json', size: 11914 },
+    { path: 'layout.json', size: 255855 },
+    { path: 'target/layer-0.bin', size: 475e6 },
+    { path: 'draft/model.bin', size: 273e6 },
+    { path: 'vision/model.bin', size: 900e6 },
+    { path: 'tokenizer/tokenizer.json', size: 19e6 },
+  ];
+  const spLegacy = analyzeModelAdaptation('incoai/Qwen3.6-35B-A3B-Splash', legacyPkgFiles, m4Max48);
+  assert.equal(spLegacy.family, 'splash');
+  assert.ok(spLegacy.warning.includes('弃用'));
+  assert.equal(spLegacy.companion_repo.kind, 'replacement');
+  assert.equal(spLegacy.companion_repo.repo_id, 'mlx-community/Qwen3.6-35B-A3B-4bit');
+
+  // Non-Splash repo & DFlash2 draft-only repo return null
+  assert.equal(
+    analyzeModelAdaptation(
+      'Qwen/Qwen2.5-7B',
+      [{ path: 'model-Q4_K_M.gguf', size: 4e9 }],
+      m4Max48
+    ),
+    null
+  );
+  assert.equal(
+    analyzeModelAdaptation(
+      'incoai/Qwen4-35B-A3B-DFlash2',
+      [
+        { path: 'config.json', size: 2072 },
+        { path: 'model.safetensors', size: 790e6 },
+      ],
+      m4Max48
+    ),
+    null
+  );
+});

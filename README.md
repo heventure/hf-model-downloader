@@ -23,9 +23,10 @@
 - **双国内线路加速**
   - 一键切换 **hf-mirror**（支持自定义镜像地址）。
   - 解析模型时自动探测 **ModelScope (`modelscope.cn`)** 是否存在精确或候选镜像，并提示一键切换为国内高速线路下载。
-- **Strata / Basalt 硬件智能适配**
-  - 自动探测当前设备的 Apple Silicon 统一内存、NVIDIA 显卡型号/显存与 Blackwell (`sm_120`) 架构支持。
+- **Strata / Basalt / Splash 硬件智能适配**
+  - 自动探测当前设备的 Apple Silicon（含 M1/M2/M3/M4/M5 代际）统一内存、NVIDIA 显卡型号/显存与 Blackwell (`sm_120`) 架构支持。
   - 解析 `.strata` 或 `.basalt` 仓库时自动预选与当前硬件匹配的档位、PLE 查表文件与必需支持文件（`tokenizer/*` 等），支持手动调整并随时点击**恢复设备推荐**。
+  - 解析 **Splash**（macOS `incoai/splash`）兼容的 GGUF / MLX 仓库时，自动校验 Apple M3+ 兼容性、按统一内存推荐量化版本与 `mmproj` 视觉投影、自动排除冗余文件，提供**一键下载配套 DFlash2 草稿模型**及实时 `splash serve` 启动命令（并对已弃用的旧版 `manifest.json` 打包格式提示切换上游 MLX 仓库）。
 - **多线程分片 + 多文件并行下载引擎**
   - 支持配置**并行下载文件数 (1–8)** 与**单文件下载线程数 (1–16)**，大文件自动探测 HTTP `Range` 并分片并发写入。
   - 基于 `.part` 与 `.part.meta.json` 实现可靠断点续传；任务历史自动持久化至本地，应用重启或升级版本后自动恢复未完成任务为暂停状态，一键继续下载。

@@ -545,7 +545,7 @@ function cleanCardLabel(rawLabel, candidateRepo, currentRepoId) {
   const candLower = candidateRepo.toLowerCase();
   const curLower = currentRepoId.toLowerCase();
   const familyLower = curLower.replace(
-    /(?:-(?:strata|basalt|gguf|fp8|nvfp4|lora|mlx(?:-\d+bit)?))$/i,
+    /(?:-(?:strata|basalt|splash(?:-\d+bit)?|gguf|fp8|nvfp4|lora|mlx(?:-\d+bit)?))$/i,
     ''
   );
   let suffix = '';
@@ -2220,12 +2220,15 @@ async function detectHardware() {
 
   if (platform === 'darwin' && arch === 'arm64') {
     const gpuName = cpuModel || 'Apple Silicon';
+    const genMatch = gpuName.match(/\bM(\d+)\b/i);
+    const appleSiliconGen = genMatch ? Number.parseInt(genMatch[1], 10) : null;
     return {
       platform,
       arch,
       ram_gb: ramGb,
       cpu_model: cpuModel,
       is_apple_silicon: true,
+      apple_silicon_gen: appleSiliconGen,
       gpu_vendor: 'apple',
       gpu_name: gpuName,
       gpu_count: 1,
@@ -2280,6 +2283,7 @@ async function detectHardware() {
         ram_gb: ramGb,
         cpu_model: cpuModel,
         is_apple_silicon: false,
+        apple_silicon_gen: null,
         gpu_vendor: 'nvidia',
         gpu_name: gpuName,
         gpu_count: gpus.length,
@@ -2326,6 +2330,7 @@ async function detectHardware() {
           ram_gb: ramGb,
           cpu_model: cpuModel,
           is_apple_silicon: false,
+          apple_silicon_gen: null,
           gpu_vendor: vendor,
           gpu_name: gpuName,
           gpu_count: sorted.length,
@@ -2348,6 +2353,7 @@ async function detectHardware() {
     ram_gb: ramGb,
     cpu_model: cpuModel,
     is_apple_silicon: false,
+    apple_silicon_gen: null,
     gpu_vendor: 'unknown',
     gpu_name: '',
     gpu_count: 0,
@@ -2360,11 +2366,363 @@ async function detectHardware() {
   };
 }
 
+const SPLASH_FAMILIES = [
+  {
+    name: 'Qwen4-35B-A3B',
+    re: /qwen4[-_.]?35b[-_.]?a3b/i,
+    draftRepo: 'incoai/Qwen4-35B-A3B-DFlash2',
+    vision: true,
+    projectors: ['BF16', 'F32', 'F16'],
+    mlxReplacement: 'mlx-community/Qwen4-35B-A3B-4bit',
+  },
+  {
+    name: 'Qwen3.8-27B',
+    re: /qwen3\.?8[-_.]?27b/i,
+    draftRepo: 'incoai/Qwen3.8-27B-DFlash2',
+    vision: true,
+    projectors: ['BF16', 'F32', 'F16'],
+    mlxReplacement: 'mlx-community/Qwen3.8-27B-4bit',
+  },
+  {
+    name: 'Qwen3.6-35B-A3B',
+    re: /qwen3\.?6[-_.]?35b[-_.]?a3b/i,
+    draftRepo: 'incoai/Qwen3.6-35B-A3B-DFlash2',
+    vision: true,
+    projectors: ['BF16', 'F32', 'F16'],
+    mlxReplacement: 'mlx-community/Qwen3.6-35B-A3B-4bit',
+  },
+  {
+    name: 'Qwen3.5-122B-A10B',
+    re: /(?:qwen3\.?5[-_.]?122b|ornith[-_.]?1\.?5[-_.]?122b)/i,
+    draftRepo: 'incoai/Ornith-1.5-122B-DFlash2',
+    vision: true,
+    projectors: ['BF16', 'F32', 'F16'],
+    mlxReplacement: 'ornith-ai/Ornith-1.5-122B-MLX-4bit',
+  },
+  {
+    name: 'Qwen3.8-Flash-Next',
+    re: /qwen3\.?8[-_.]?flash[-_.]?next/i,
+    draftRepo: 'incoai/Qwen3.8-Flash-Next-DFlash2',
+    vision: true,
+    projectors: ['BF16', 'F32', 'F16'],
+    mlxReplacement: 'mlx-community/Qwen3.8-Flash-Next-4bit',
+  },
+  {
+    name: 'Flint',
+    re: /(?:^|[/_-])flint(?:[/_.-]|$)/i,
+    draftRepo: 'incoai/Flint-DFlash2',
+    vision: false,
+    projectors: [],
+    mlxReplacement: 'mlx-community/flint-mixed-3-4bit',
+  },
+  {
+    name: 'Inkling-2-Mini',
+    re: /inkling[-_.]?2[-_.]?mini/i,
+    draftRepo: 'incoai/Inkling-2-Mini-DFlash2',
+    vision: true,
+    projectors: ['BF16', 'F32', 'F16', 'Q8_0'],
+    mlxReplacement: 'mlx-community/Inkling-2-Mini-4bit',
+  },
+];
+
+function matchSplashFamily(repoId) {
+  const id = String(repoId || '');
+  return SPLASH_FAMILIES.find((fam) => fam.re.test(id)) || null;
+}
+
+function analyzeSplashAdaptation(repoId, files, hardware) {
+  const repo = String(repoId || '');
+  if (/(?:^|[-_/])dflash2?(?:[-_.]|$)/i.test(repo)) return null;
+
+  const hasLegacySplashPkg =
+    files.some((f) => f.path.toLowerCase() === 'manifest.json') &&
+    files.some((f) => f.path.toLowerCase().startsWith('target/') && f.path.toLowerCase().endsWith('.bin')) &&
+    files.some((f) => f.path.toLowerCase().startsWith('draft/') && f.path.toLowerCase().endsWith('.bin'));
+
+  const hasSplashPrep =
+    files.some((f) => f.path.toLowerCase() === 'splash-prep.json') ||
+    /-splash(?:-\d+bit)?$/i.test(repo);
+
+  const family = matchSplashFamily(repo);
+  const isGgufCompanion = (p) => {
+    const lower = p.toLowerCase();
+    const base = path.posix.basename(lower);
+    return (
+      lower.startsWith('engram/') ||
+      base.includes('mmproj') ||
+      /(?:^|[._-])imatrix(?:[._-]|$)/.test(base) ||
+      base.endsWith('.imatrix.gguf') ||
+      /(?:^|[-_./])(mtp|dflash)(?:[-_.]|$)/.test(lower)
+    );
+  };
+  const targetGgufs = files.filter(
+    (f) => f.path.toLowerCase().endsWith('.gguf') && !isGgufCompanion(f.path)
+  );
+  const hasSafetensors = files.some((f) => f.path.toLowerCase().endsWith('.safetensors'));
+  const isSplashGguf = Boolean((family || hasSplashPrep) && targetGgufs.length > 0);
+  const isSplashMlx = Boolean(
+    !isSplashGguf &&
+      !hasLegacySplashPkg &&
+      ((hasSafetensors && (family && /mlx|[2-8]bit|nvfp4|mxfp4|splash/i.test(repo))) ||
+        (hasSafetensors && hasSplashPrep))
+  );
+
+  if (!hasLegacySplashPkg && !isSplashGguf && !isSplashMlx) return null;
+
+  const ramGb = Number(hardware.ram_gb || 16);
+  const genMatch = hardware.gpu_name ? hardware.gpu_name.match(/\bM(\d+)\b/i) : null;
+  const chipGen = Number.isFinite(hardware.apple_silicon_gen)
+    ? hardware.apple_silicon_gen
+    : genMatch
+      ? Number.parseInt(genMatch[1], 10)
+      : null;
+
+  let compatible = Boolean(hardware.is_apple_silicon && (!chipGen || chipGen >= 3));
+  let warning = null;
+  if (!hardware.is_apple_silicon) {
+    warning =
+      'Splash 仅支持 Apple Silicon (M3 及以上) Mac。若为其他 Mac 设备代下载可继续；本机运行建议使用对应平台引擎。';
+  } else if (chipGen && chipGen < 3) {
+    warning = `检测到 ${hardware.gpu_name}，Splash 需要 Apple M3 及以上芯片与 macOS 26.4+；本机可能无法直接运行。`;
+  }
+
+  // 1) Legacy Splash pre-packed repo (incoai/*-Splash)
+  if (hasLegacySplashPkg) {
+    const visionFiles = files.filter((f) => f.path.toLowerCase().startsWith('vision/'));
+    const requiredFiles = files
+      .filter((f) => !f.path.toLowerCase().startsWith('vision/'))
+      .map((f) => f.path);
+    const mlxTarget = family ? family.mlxReplacement : null;
+    const legacyWarn = mlxTarget
+      ? `新版 Splash 已弃用 manifest.json 预打包格式，官方推荐直接运行上游 MLX 仓库 (${mlxTarget})。`
+      : '新版 Splash 已弃用 manifest.json 预打包格式，建议改用 Splash 支持的上游 MLX 或 GGUF 仓库。';
+    warning = warning ? `${legacyWarn} ${warning}` : legacyWarn;
+
+    const groups = [];
+    if (visionFiles.length) {
+      groups.push({
+        id: 'extras',
+        title: '可选扩展组件',
+        mode: 'multi',
+        recommendedIds: ['vision'],
+        options: [
+          {
+            id: 'vision',
+            label: 'Vision 多模态视觉编码器',
+            desc: '推荐 · 仅图文理解时需要',
+            size: visionFiles.reduce((acc, f) => acc + Number(f.size || 0), 0),
+            files: visionFiles.map((f) => f.path),
+          },
+        ],
+      });
+    }
+
+    return {
+      family: 'splash',
+      compatible,
+      warning,
+      reason: '检测到旧版 Splash 预打包仓库（内含 target / draft 权重与分词器）。',
+      groups,
+      required_files: requiredFiles,
+      recommended_files: files.map((f) => f.path),
+      companion_repo: mlxTarget
+        ? {
+            repo_id: mlxTarget,
+            kind: 'replacement',
+            label: '推荐改用上游 MLX 仓库（新版 Splash 原生支持）',
+            desc: '新版 Splash 已弃用预打包格式，点击可直接切换到官方推荐的 MLX 仓库。',
+          }
+        : null,
+      cli_mode: null,
+    };
+  }
+
+  const draftCompanion =
+    family && family.draftRepo
+      ? {
+          repo_id: family.draftRepo,
+          kind: 'draft',
+          label: 'DFlash2 投机解码草稿模型（Splash 运行必需）',
+          desc: 'Splash 启动时会自动从 HF 缓存加载该草稿模型，建议一并下载以便离线直跑。',
+        }
+      : null;
+
+  // 2) Splash GGUF target repo
+  if (isSplashGguf) {
+    const quantMap = new Map();
+    for (const f of targetGgufs) {
+      let quantId;
+      if (f.path.includes('/')) {
+        quantId = f.path.split('/', 1)[0];
+      } else {
+        const stem = path.posix
+          .basename(f.path, path.posix.extname(f.path))
+          .replace(GGUF_SHARD_RE, '');
+        const qm = stem.match(
+          /(?:^|[._-])((?:(?:UD|RCO)[-_])?(?:(?:IQ|Q)\d(?:_[A-Z0-9_]+)?|(?:BF|F)16|F32|NVFP4|MXFP4|PQ2_0))(?:$|[._-])/i
+        );
+        quantId = qm ? qm[1] : stem;
+      }
+      if (!quantMap.has(quantId)) quantMap.set(quantId, []);
+      quantMap.get(quantId).push(f);
+    }
+
+    const quantOptions = [...quantMap.entries()]
+      .map(([id, items]) => ({
+        id,
+        label: id,
+        desc: items.length > 1 ? `${items.length} 个分片 GGUF` : 'GGUF 权重文件',
+        size: items.reduce((acc, f) => acc + Number(f.size || 0), 0),
+        files: items.map((f) => f.path),
+      }))
+      .sort((a, b) => a.size - b.size);
+
+    const isFloatHeavy = (id) => /^(?:BF|F)16$|^F32$/i.test(id);
+    let chosenQuant = quantOptions[0] || null;
+    if (quantOptions.length) {
+      if (hardware.is_apple_silicon) {
+        const maxWeightGb = ramGb >= 48 ? ramGb * 0.75 : ramGb * 0.72;
+        const candidates = quantOptions.filter(
+          (o) => !isFloatHeavy(o.id) && o.size / 1e9 <= maxWeightGb
+        );
+        if (candidates.length) {
+          chosenQuant = candidates[candidates.length - 1];
+        } else {
+          chosenQuant = quantOptions[0];
+          const minGb = (chosenQuant.size / 1e9).toFixed(1);
+          const memWarn = `当前设备统一内存 ${ramGb} GB，最小量化版本约 ${minGb} GB，运行可能内存吃紧或需配合 --max-memory。`;
+          warning = warning ? `${warning} ${memWarn}` : memWarn;
+        }
+      } else {
+        const preferred = ['UD-Q4_K_M', 'Q4_K_M', 'UD-Q4_K_S', 'Q4_K_S', 'UD-IQ4_NL', 'Q4_0'];
+        const hit = preferred
+          .map((pid) => quantOptions.find((o) => o.id.toUpperCase() === pid))
+          .find(Boolean);
+        chosenQuant = hit || quantOptions[Math.floor(quantOptions.length / 2)];
+      }
+    }
+
+    const requiredSupportFiles = files
+      .filter((f) => {
+        if (f.path.includes('/')) return false;
+        const lower = f.path.toLowerCase();
+        return (
+          META_FILENAMES.has(lower) ||
+          lower === 'manifest.tsv' ||
+          lower === 'splash-prep.json' ||
+          lower === 'chat_template.jinja' ||
+          lower === 'preprocessor_config.json' ||
+          lower === 'processor_config.json' ||
+          lower === 'video_preprocessor_config.json' ||
+          lower.startsWith('tokenizer')
+        );
+      })
+      .map((f) => f.path);
+
+    let chosenMmproj = null;
+    const mmprojFiles = files.filter((f) =>
+      f.path.toLowerCase().endsWith('.gguf') && /mmproj/i.test(path.posix.basename(f.path))
+    );
+    if ((!family || family.vision) && mmprojFiles.length) {
+      const order = family && family.projectors.length ? family.projectors : ['BF16', 'F32', 'F16', 'Q8_0'];
+      for (const ptype of order) {
+        const hit = mmprojFiles.find((f) =>
+          new RegExp(`(?:^|[-_.])${ptype}(?:[-_.]|$)`, 'i').test(path.posix.basename(f.path, '.gguf'))
+        );
+        if (hit) {
+          chosenMmproj = { file: hit, ptype };
+          break;
+        }
+      }
+      if (!chosenMmproj) {
+        const hit = mmprojFiles[0];
+        const m = path.posix.basename(hit.path, '.gguf').match(/(BF16|F32|F16|Q8_0)/i);
+        chosenMmproj = { file: hit, ptype: m ? m[1].toUpperCase() : '视觉投影' };
+      }
+    }
+
+    const groups = [];
+    if (quantOptions.length) {
+      groups.push({
+        id: 'main',
+        title: `Splash 目标量化版本（${family ? family.name : 'GGUF'} · 必选其一）`,
+        mode: 'single',
+        recommendedId: chosenQuant ? chosenQuant.id : quantOptions[0].id,
+        options: quantOptions,
+      });
+    }
+    if (chosenMmproj) {
+      groups.push({
+        id: 'extras',
+        title: '可选扩展组件',
+        mode: 'multi',
+        recommendedIds: ['vision'],
+        options: [
+          {
+            id: 'vision',
+            label: `Vision 视觉投影 (${chosenMmproj.ptype})`,
+            desc: '推荐 · 取消勾选对应 --language-only 纯文本模式',
+            size: Number(chosenMmproj.file.size || 0),
+            files: [chosenMmproj.file.path],
+          },
+        ],
+      });
+    }
+
+    const recommendedFiles = [...requiredSupportFiles];
+    if (chosenQuant) recommendedFiles.push(...chosenQuant.files);
+    if (chosenMmproj) recommendedFiles.push(chosenMmproj.file.path);
+
+    const reason = hardware.is_apple_silicon
+      ? `检测到 ${hardware.summary}，已按 Splash 内存策略推荐 ${chosenQuant ? chosenQuant.label : '默认版本'}${
+          chosenMmproj ? ` + ${chosenMmproj.ptype} 视觉投影` : ''
+        }（自动排除 MTP/Engram/imatrix 冗余文件）。`
+      : `已为 Mac Splash 预选常见量化 ${chosenQuant ? chosenQuant.label : '默认版本'}${
+          chosenMmproj ? ` + ${chosenMmproj.ptype} 视觉投影` : ''
+        }，可按需切换。`;
+
+    return {
+      family: 'splash',
+      compatible,
+      warning,
+      reason,
+      groups,
+      required_files: requiredSupportFiles,
+      recommended_files: [...new Set(recommendedFiles)],
+      companion_repo: draftCompanion,
+      cli_mode: 'gguf',
+    };
+  }
+
+  // 3) Splash MLX / splash-prep.json repo
+  const weightBytes = files
+    .filter((f) => /\.(safetensors|bin)$/i.test(f.path))
+    .reduce((acc, f) => acc + Number(f.size || 0), 0);
+  if (hardware.is_apple_silicon && weightBytes / 1e9 > ramGb * 0.78) {
+    const memWarn = `当前模型权重约 ${(weightBytes / 1e9).toFixed(1)} GB，接近或超出本机 ${ramGb} GB 统一内存安全上限，Splash 运行可能内存吃紧。`;
+    warning = warning ? `${warning} ${memWarn}` : memWarn;
+  }
+  const allPaths = files.map((f) => f.path);
+  return {
+    family: 'splash',
+    compatible,
+    warning,
+    reason: `检测到 Splash 兼容的 ${family ? family.name : 'MLX'} 仓库，已选中完整模型与分词器文件。`,
+    groups: [],
+    required_files: allPaths,
+    recommended_files: allPaths,
+    companion_repo: draftCompanion,
+    cli_mode: 'mlx',
+  };
+}
+
 function analyzeModelAdaptation(repoId, files, hardware) {
   if (!Array.isArray(files) || !files.length || !hardware) return null;
   const hasStrata = files.some((f) => f.path.toLowerCase().endsWith('.strata'));
   const hasBasalt = files.some((f) => f.path.toLowerCase().endsWith('.basalt'));
-  if (!hasStrata && !hasBasalt) return null;
+  if (!hasStrata && !hasBasalt) {
+    return analyzeSplashAdaptation(repoId, files, hardware);
+  }
 
   const ramGb = Number(hardware.ram_gb || 16);
 
