@@ -1154,6 +1154,43 @@ class DownloadManager {
     await fs.promises.rename(tmpRef, refPath);
   }
 
+  _inspectPartialProgress(mpartPath, metaPath, partPath, expected) {
+    let mpartBytes = 0;
+    let hasMpart = false;
+    if (expected > 0 && fs.existsSync(mpartPath)) {
+      try {
+        const mst = fs.statSync(mpartPath);
+        const meta = mst.size === expected ? this._readMeta(metaPath, expected) : null;
+        if (meta) {
+          hasMpart = true;
+          mpartBytes = meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
+        }
+      } catch {
+        // Ignore stat error
+      }
+    }
+    let partBytes = 0;
+    let hasPart = false;
+    if (fs.existsSync(partPath)) {
+      try {
+        const sz = fs.statSync(partPath).size;
+        if (expected === 0 || sz <= expected) {
+          hasPart = true;
+          partBytes = sz;
+        }
+      } catch {
+        // Ignore stat error
+      }
+    }
+    if (hasMpart && (!hasPart || mpartBytes >= partBytes)) {
+      return { mode: 'mpart', bytes: mpartBytes };
+    }
+    if (hasPart) {
+      return { mode: 'part', bytes: partBytes };
+    }
+    return { mode: 'none', bytes: 0 };
+  }
+
   _scanTaskDiskProgress(task) {
     if (task.status === 'cancelled') return;
     let downloaded = 0;
@@ -1177,15 +1214,13 @@ class DownloadManager {
             continue;
           }
         }
-        const mpartPath = `${downloadPath}.mpart`;
-        const metaPath = `${mpartPath}.json`;
-        const partPath = `${downloadPath}.part`;
-        const meta = expected > 0 ? this._readMeta(metaPath, expected) : null;
-        if (meta && fs.existsSync(mpartPath)) {
-          downloaded += meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
-        } else if (fs.existsSync(partPath)) {
-          downloaded += fs.statSync(partPath).size;
-        }
+        const partial = this._inspectPartialProgress(
+          `${downloadPath}.mpart`,
+          `${downloadPath}.mpart.json`,
+          `${downloadPath}.part`,
+          expected
+        );
+        downloaded += partial.bytes;
       } catch {
         // Ignore individual file stat errors
       }
@@ -1245,6 +1280,7 @@ class DownloadManager {
           pauseRequested: status === 'paused',
           cancelRequested: status === 'cancelled',
           abortControllers: new Set(),
+          runId: 0,
           runningPromise: null,
         };
         this._scanTaskDiskProgress(task);
@@ -1388,12 +1424,14 @@ class DownloadManager {
       pauseRequested: false,
       cancelRequested: false,
       abortControllers: new Set(),
+      runId: 0,
       runningPromise: null,
     };
 
     this.tasks.set(task.id, task);
     this._emit(true);
-    task.runningPromise = this._runTask(task);
+    const runId = ++task.runId;
+    task.runningPromise = this._runTask(task, runId);
     return this._snapshot(task);
   }
 
@@ -1423,33 +1461,51 @@ class DownloadManager {
     return null;
   }
 
-  async _probeRangeSupport(task, url) {
-    const ac = new AbortController();
-    task.abortControllers.add(ac);
-    try {
-      const headers = {
-        Range: 'bytes=0-0',
-        'Accept-Encoding': 'identity',
-      };
-      if (task.token) headers.Authorization = `Bearer ${task.token}`;
-      const resp = await requestStream(url, {
-        headers,
-        timeout: 20000,
-        signal: ac.signal,
-      });
-      resp.stream.resume();
-      const cr = String(resp.headers['content-range'] || '');
-      const match = cr.match(/bytes\s+0-0\/(\d+)/i);
-      if (resp.status === 206 && match) {
-        return { supportsRange: true, totalSize: Number(match[1]) };
+  _isTaskStopped(task, runId = task.runId) {
+    return task.cancelRequested || task.pauseRequested || task.runId !== runId;
+  }
+
+  async _probeRangeSupport(task, url, runId = task.runId) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this._isTaskStopped(task, runId)) {
+        return { supportsRange: false, totalSize: 0, error: null };
       }
-      return { supportsRange: false, totalSize: 0 };
-    } catch (err) {
-      if (task.cancelRequested || task.pauseRequested) throw err;
-      return { supportsRange: false, totalSize: 0 };
-    } finally {
-      task.abortControllers.delete(ac);
+      const ac = new AbortController();
+      task.abortControllers.add(ac);
+      try {
+        const headers = {
+          Range: 'bytes=0-0',
+          'Accept-Encoding': 'identity',
+        };
+        if (task.token) headers.Authorization = `Bearer ${task.token}`;
+        const resp = await requestStream(url, {
+          headers,
+          timeout: 20000,
+          signal: ac.signal,
+        });
+        resp.stream.resume();
+        const cr = String(resp.headers['content-range'] || '');
+        const match = cr.match(/bytes\s+0-0\/(\d+)/i);
+        if (resp.status === 206 && match) {
+          return { supportsRange: true, totalSize: Number(match[1]), error: null };
+        }
+        return { supportsRange: false, totalSize: 0, error: null };
+      } catch (err) {
+        if (this._isTaskStopped(task, runId)) throw err;
+        if (err instanceof HttpRequestError && err.status >= 400 && err.status < 500) {
+          return { supportsRange: false, totalSize: 0, error: err };
+        }
+        lastError = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+      } finally {
+        task.abortControllers.delete(ac);
+      }
     }
+    return { supportsRange: false, totalSize: 0, error: lastError };
   }
 
   async _verifySha256OrThrow(filePath, expectedSha256, cleanupPaths, resetFn) {
@@ -1466,7 +1522,16 @@ class DownloadManager {
     }
   }
 
-  async _downloadFileMultipart(task, f, url, finalPath, totalSize, onDeltaBytes, resetFileBytes) {
+  async _downloadFileMultipart(
+    task,
+    f,
+    url,
+    finalPath,
+    totalSize,
+    onDeltaBytes,
+    resetFileBytes,
+    runId = task.runId
+  ) {
     const mpartPath = `${finalPath}.mpart`;
     const metaPath = `${mpartPath}.json`;
     const metaTmpPath = `${metaPath}.tmp`;
@@ -1509,7 +1574,12 @@ class DownloadManager {
       fh = await fs.promises.open(mpartPath, 'r+');
     }
 
-    task.activeFiles.set(f.path, { path: f.path, threads: meta.chunks.length });
+    const pendingChunks = meta.chunks.filter((c) => c.current <= c.end);
+    const concurrency = Math.max(
+      1,
+      Math.min(task.threads_per_file, pendingChunks.length || 1)
+    );
+    task.activeFiles.set(f.path, { path: f.path, threads: concurrency });
     this._emit(true);
 
     let lastMetaWrite = Date.now();
@@ -1531,7 +1601,8 @@ class DownloadManager {
     const runChunk = async (chunk) => {
       let retries = 0;
       while (chunk.current <= chunk.end) {
-        if (task.cancelRequested || task.pauseRequested) return;
+        if (this._isTaskStopped(task, runId)) return;
+        const before = chunk.current;
         const ac = new AbortController();
         task.abortControllers.add(ac);
         try {
@@ -1566,7 +1637,7 @@ class DownloadManager {
           }
 
           for await (const buf of resp.stream) {
-            if (task.cancelRequested || task.pauseRequested) return;
+            if (this._isTaskStopped(task, runId)) return;
             const remain = chunk.end - chunk.current + 1;
             if (remain <= 0) break;
             const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
@@ -1591,11 +1662,22 @@ class DownloadManager {
           }
           retries = 0;
         } catch (err) {
-          if (task.cancelRequested || task.pauseRequested) return;
+          if (this._isTaskStopped(task, runId)) return;
+          if (
+            err instanceof HttpRequestError &&
+            [400, 401, 403, 404, 416].includes(err.status)
+          ) {
+            throw err;
+          }
           if (err && err.noRetry) throw err;
+          if (chunk.current > before) {
+            retries = 0;
+            await new Promise((r) => setTimeout(r, 300));
+            continue;
+          }
           retries += 1;
-          if (retries > 5) throw err;
-          await new Promise((r) => setTimeout(r, Math.min(2000, 200 * retries)));
+          if (retries > 8) throw err;
+          await new Promise((r) => setTimeout(r, Math.min(5000, 500 * retries)));
         } finally {
           task.abortControllers.delete(ac);
         }
@@ -1603,9 +1685,19 @@ class DownloadManager {
     };
 
     try {
-      const results = await Promise.allSettled(meta.chunks.map((c) => runChunk(c)));
+      const chunkQueue = [...pendingChunks];
+      const chunkWorker = async () => {
+        while (!this._isTaskStopped(task, runId)) {
+          const chunk = chunkQueue.shift();
+          if (!chunk) break;
+          await runChunk(chunk);
+        }
+      };
+      const results = await Promise.allSettled(
+        Array.from({ length: concurrency }, () => chunkWorker())
+      );
       const rejected = results.find((r) => r.status === 'rejected');
-      if (rejected && !task.cancelRequested && !task.pauseRequested) {
+      if (rejected && !this._isTaskStopped(task, runId)) {
         throw rejected.reason;
       }
     } finally {
@@ -1615,7 +1707,7 @@ class DownloadManager {
       await fh.close();
     }
 
-    if (task.cancelRequested || task.pauseRequested) {
+    if (this._isTaskStopped(task, runId)) {
       return true;
     }
 
@@ -1642,7 +1734,16 @@ class DownloadManager {
     return true;
   }
 
-  async _downloadFileSingle(task, f, url, finalPath, partPath, expected, resetFileBytes) {
+  async _downloadFileSingle(
+    task,
+    f,
+    url,
+    finalPath,
+    partPath,
+    expected,
+    resetFileBytes,
+    runId = task.runId
+  ) {
     let offset = 0;
     if (fs.existsSync(partPath)) {
       offset = (await fs.promises.stat(partPath)).size;
@@ -1673,8 +1774,13 @@ class DownloadManager {
     this._emit(true);
 
     let fileBytes = offset;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (task.cancelRequested || task.pauseRequested) return;
+    let consecutiveErrors = 0;
+    let restartedFromZero = false;
+    let addedUnknownTotal = false;
+    const MAX_CONSECUTIVE_ERRORS = 8;
+
+    while (true) {
+      if (this._isTaskStopped(task, runId)) return;
 
       const startOffset = fileBytes;
       const headers = { 'Accept-Encoding': 'identity' };
@@ -1692,48 +1798,101 @@ class DownloadManager {
         });
       } catch (err) {
         task.abortControllers.delete(ac);
-        if (err instanceof HttpRequestError && err.status === 416 && startOffset > 0) {
-          await fs.promises.rm(partPath, { force: true });
-          fileBytes = 0;
-          resetFileBytes(f.path, 0);
-          continue;
+        if (this._isTaskStopped(task, runId)) return;
+        if (err instanceof HttpRequestError) {
+          if (err.status === 416) {
+            if (expected > 0 && startOffset < expected) {
+              throw new Error(
+                `远端文件大小已变更 (HTTP 416，本地偏移 ${startOffset} < 预期 ${expected})，请重新解析模型`
+              );
+            }
+            if ((expected === 0 || startOffset >= expected) && !restartedFromZero) {
+              await fs.promises.rm(partPath, { force: true });
+              restartedFromZero = true;
+              fileBytes = 0;
+              resetFileBytes(f.path, 0);
+              continue;
+            }
+            throw err;
+          }
+          if ([400, 401, 403, 404].includes(err.status)) {
+            throw err;
+          }
         }
-        if (task.cancelRequested || task.pauseRequested) return;
-        if (attempt < 4) {
-          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
-          continue;
-        }
-        throw err;
+        consecutiveErrors += 1;
+        if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) throw err;
+        await new Promise((r) => setTimeout(r, Math.min(5000, 500 * consecutiveErrors)));
+        continue;
       }
 
-      let append = resp.status === 206 && startOffset > 0;
+      const append = resp.status === 206 && startOffset > 0;
       if (append) {
         const cr = String(resp.headers['content-range'] || '');
-        const crMatch = cr.match(/^bytes\s+(\d+)-/i);
+        const crMatch = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+        if (
+          crMatch &&
+          crMatch[3] !== '*' &&
+          expected > 0 &&
+          Number(crMatch[3]) !== expected
+        ) {
+          resp.stream.destroy();
+          task.abortControllers.delete(ac);
+          throw new Error(
+            `远端文件大小已变更 (预期 ${expected}，服务器返回 ${crMatch[3]})，请重新解析模型`
+          );
+        }
         if (!crMatch || Number(crMatch[1]) !== startOffset) {
           resp.stream.destroy();
           task.abortControllers.delete(ac);
-          await fs.promises.rm(partPath, { force: true });
-          fileBytes = 0;
-          resetFileBytes(f.path, 0);
-          continue;
+          if (!restartedFromZero) {
+            await fs.promises.rm(partPath, { force: true });
+            restartedFromZero = true;
+            fileBytes = 0;
+            resetFileBytes(f.path, 0);
+            continue;
+          }
+          throw new Error(`断点续传 Content-Range 校验失败: ${cr || '缺失'}`);
         }
       } else {
+        const clHdr = resp.headers['content-length'];
+        if (
+          expected > 0 &&
+          clHdr !== undefined &&
+          Number.isFinite(Number(clHdr)) &&
+          Number(clHdr) !== expected
+        ) {
+          resp.stream.destroy();
+          task.abortControllers.delete(ac);
+          throw new Error(
+            `远端文件大小已变更 (预期 ${expected}，服务器返回 ${clHdr})，请重新解析模型`
+          );
+        }
+        if (startOffset > 0) {
+          if (restartedFromZero) {
+            resp.stream.destroy();
+            task.abortControllers.delete(ac);
+            throw new Error('服务器不支持断点续传且重复重置下载');
+          }
+          restartedFromZero = true;
+        }
         fileBytes = 0;
         resetFileBytes(f.path, 0);
       }
 
-      if (expected === 0 && resp.headers['content-length']) {
+      if (expected === 0 && !addedUnknownTotal && resp.headers['content-length']) {
         const cl = Number(resp.headers['content-length']);
         if (Number.isFinite(cl) && cl > 0) {
           task.total_bytes += fileBytes + cl;
+          addedUnknownTotal = true;
         }
       }
 
+      const beforeBytes = fileBytes;
       const fh = await fs.promises.open(partPath, append ? 'r+' : 'w+');
+      let streamErr = null;
       try {
         for await (const buf of resp.stream) {
-          if (task.cancelRequested || task.pauseRequested) return;
+          if (this._isTaskStopped(task, runId)) return;
           const writeOffset = fileBytes;
           let written = 0;
           while (written < buf.length) {
@@ -1749,29 +1908,34 @@ class DownloadManager {
           resetFileBytes(f.path, fileBytes);
         }
       } catch (err) {
-        if (task.cancelRequested || task.pauseRequested) return;
-        if (attempt >= 4) throw err;
-        continue;
+        if (this._isTaskStopped(task, runId)) return;
+        streamErr = err;
       } finally {
         await fh.close();
         task.abortControllers.delete(ac);
       }
 
-      if (task.cancelRequested || task.pauseRequested) return;
+      if (this._isTaskStopped(task, runId)) return;
 
-      if (!resp.stream.complete) {
-        if (attempt < 4) continue;
-        throw new Error('HTTP 响应流意外中断');
-      }
-
-      if (expected > 0 && fileBytes < expected) {
-        if (attempt < 4) continue;
-        throw new Error(`文件下载不完整 (${fileBytes}/${expected})`);
+      if (streamErr || !resp.stream.complete || (expected > 0 && fileBytes < expected)) {
+        if (fileBytes > beforeBytes) {
+          consecutiveErrors = 0;
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        consecutiveErrors += 1;
+        if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
+          if (streamErr) throw streamErr;
+          if (!resp.stream.complete) throw new Error('HTTP 响应流意外中断');
+          throw new Error(`文件下载不完整 (${fileBytes}/${expected})`);
+        }
+        await new Promise((r) => setTimeout(r, Math.min(5000, 500 * consecutiveErrors)));
+        continue;
       }
       break;
     }
 
-    if (task.cancelRequested || task.pauseRequested) return;
+    if (this._isTaskStopped(task, runId)) return;
 
     const st = await fs.promises.stat(partPath);
     if (expected > 0 && st.size !== expected) {
@@ -1789,7 +1953,7 @@ class DownloadManager {
     await fs.promises.rename(partPath, finalPath);
   }
 
-  async _runTask(task) {
+  async _runTask(task, runId = task.runId) {
     const targetRoot = task.target_dir;
     try {
       await fs.promises.mkdir(targetRoot, { recursive: true });
@@ -1798,20 +1962,19 @@ class DownloadManager {
         await this._writeCacheRef(task);
       }
     } catch (err) {
-      task.status = 'error';
-      task.error = `无法创建下载目录: ${err.message}`;
-      this._emit(true);
+      if (task.runId === runId) {
+        task.status = 'error';
+        task.error = `无法创建下载目录: ${err.message}`;
+        this._emit(true);
+      }
       return;
     }
 
-    if (task.cancelRequested) {
-      task.status = 'cancelled';
-      this._emit(true);
-      return;
-    }
-    if (task.pauseRequested) {
-      task.status = 'paused';
-      this._emit(true);
+    if (this._isTaskStopped(task, runId)) {
+      if (task.runId === runId) {
+        task.status = task.cancelRequested ? 'cancelled' : 'paused';
+        this._emit(true);
+      }
       return;
     }
 
@@ -1868,15 +2031,8 @@ class DownloadManager {
         }
       }
 
-      const meta = expected > 0 && fs.existsSync(mpartPath) ? this._readMeta(metaPath, expected) : null;
-      if (meta) {
-        const doneBytes = meta.chunks.reduce((acc, c) => acc + (c.current - c.start), 0);
-        fileBytesMap.set(f.path, doneBytes);
-      } else if (fs.existsSync(partPath)) {
-        fileBytesMap.set(f.path, (await fs.promises.stat(partPath)).size);
-      } else {
-        fileBytesMap.set(f.path, 0);
-      }
+      const partial = this._inspectPartialProgress(mpartPath, metaPath, partPath, expected);
+      fileBytesMap.set(f.path, partial.bytes);
       pendingFiles.push(f);
     }
 
@@ -1928,7 +2084,7 @@ class DownloadManager {
       let firstError = null;
 
       const worker = async () => {
-        while (!firstError && !task.pauseRequested && !task.cancelRequested) {
+        while (!firstError && !this._isTaskStopped(task, runId)) {
           const f = queue.shift();
           if (!f) break;
 
@@ -1940,7 +2096,7 @@ class DownloadManager {
             const existing = blobPath ? inFlightBlobs.get(blobPath) : null;
             if (existing) {
               await existing.promise;
-              if (task.pauseRequested || task.cancelRequested) break;
+              if (this._isTaskStopped(task, runId)) break;
               if (fs.existsSync(blobPath)) {
                 await this._linkBlobToPointer(blobPath, pointerPath);
               } else if (fs.existsSync(existing.pointerPath)) {
@@ -1979,20 +2135,52 @@ class DownloadManager {
             }
 
             await fs.promises.mkdir(path.dirname(downloadPath), { recursive: true });
+            const urlRevision =
+              task.source !== 'modelscope' && task.commit_sha ? task.commit_sha : task.revision;
             const url = DownloadManager.buildFileUrl(
               task.source,
               task.endpoint,
               task.repo_id,
-              task.revision,
+              urlRevision,
               f.path
             );
 
             const runDownload = async () => {
+              const mpartPath = `${downloadPath}.mpart`;
+              const metaPath = `${mpartPath}.json`;
+              const partial = this._inspectPartialProgress(
+                mpartPath,
+                metaPath,
+                partPath,
+                expected
+              );
+              const wantMultipart =
+                partial.mode === 'mpart' ||
+                (partial.mode === 'none' &&
+                  task.threads_per_file > 1 &&
+                  expected >= this.multipartMinBytes);
+
               let handled = false;
-              if (task.threads_per_file > 1 && expected >= this.multipartMinBytes) {
-                const probe = await this._probeRangeSupport(task, url);
-                if (task.pauseRequested || task.cancelRequested) return;
-                if (probe.supportsRange && probe.totalSize === expected) {
+              if (wantMultipart) {
+                const probe = await this._probeRangeSupport(task, url, runId);
+                if (this._isTaskStopped(task, runId)) return;
+                if (
+                  probe.supportsRange &&
+                  expected > 0 &&
+                  probe.totalSize > 0 &&
+                  probe.totalSize !== expected
+                ) {
+                  throw new Error(
+                    `远端文件大小已变更 (预期 ${expected}，服务器返回 ${probe.totalSize})，请重新解析模型`
+                  );
+                }
+                if (partial.mode === 'mpart' && !probe.supportsRange && probe.error) {
+                  throw probe.error;
+                }
+                if (probe.supportsRange && (expected === 0 || probe.totalSize === expected)) {
+                  if (partial.mode === 'mpart') {
+                    await fs.promises.rm(partPath, { force: true });
+                  }
                   handled = await this._downloadFileMultipart(
                     task,
                     f,
@@ -2000,12 +2188,16 @@ class DownloadManager {
                     downloadPath,
                     expected,
                     (delta) => addDeltaBytes(f.path, delta),
-                    resetFileBytes
+                    resetFileBytes,
+                    runId
                   );
                 }
               }
 
-              if (!handled && !task.pauseRequested && !task.cancelRequested) {
+              if (!handled && !this._isTaskStopped(task, runId)) {
+                for (const p of [mpartPath, metaPath, `${metaPath}.tmp`]) {
+                  await fs.promises.rm(p, { force: true });
+                }
                 await this._downloadFileSingle(
                   task,
                   f,
@@ -2013,7 +2205,8 @@ class DownloadManager {
                   downloadPath,
                   partPath,
                   expected,
-                  resetFileBytes
+                  resetFileBytes,
+                  runId
                 );
               }
             };
@@ -2028,7 +2221,7 @@ class DownloadManager {
               if (blobPath) inFlightBlobs.delete(blobPath);
             }
 
-            if (task.pauseRequested || task.cancelRequested) break;
+            if (this._isTaskStopped(task, runId)) break;
 
             await this._ensureFileCached(task, f, pointerPath, blobPath);
 
@@ -2037,7 +2230,7 @@ class DownloadManager {
             this._emit(true);
           } catch (err) {
             task.activeFiles.delete(f.path);
-            if (!task.pauseRequested && !task.cancelRequested && !firstError) {
+            if (!this._isTaskStopped(task, runId) && !firstError) {
               firstError = err;
               for (const ac of task.abortControllers) ac.abort();
             }
@@ -2052,6 +2245,8 @@ class DownloadManager {
       }
 
       if (firstError) throw firstError;
+
+      if (task.runId !== runId) return;
 
       if (task.cancelRequested) {
         task.status = 'cancelled';
@@ -2076,6 +2271,7 @@ class DownloadManager {
       if (task.total_bytes === 0) task.total_bytes = task.downloaded_bytes;
       this._emit(true);
     } catch (err) {
+      if (task.runId !== runId) return;
       if (task.cancelRequested) {
         task.status = 'cancelled';
       } else if (task.pauseRequested) {
@@ -2117,6 +2313,7 @@ class DownloadManager {
     if (!task) throw new Error(`任务不存在: ${taskId}`);
     if (task.status === 'queued' || task.status === 'downloading') {
       task.pauseRequested = true;
+      task.runId = (task.runId || 0) + 1;
       task.status = 'paused';
       task.speed_bps = 0;
       task.eta_seconds = null;
@@ -2153,12 +2350,20 @@ class DownloadManager {
         );
       }
     }
+    const prev = task.runningPromise || Promise.resolve();
+    const resumeRunId = (task.runId || 0) + 1;
+    task.runId = resumeRunId;
     task.pauseRequested = false;
     task.cancelRequested = false;
     task.status = 'queued';
     task.error = '';
     this._emit(true);
-    task.runningPromise = this._runTask(task);
+    task.runningPromise = prev
+      .catch(() => {})
+      .then(() => {
+        if (this._isTaskStopped(task, resumeRunId)) return;
+        return this._runTask(task, resumeRunId);
+      });
     return this._snapshot(task);
   }
 
@@ -2166,6 +2371,7 @@ class DownloadManager {
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`任务不存在: ${taskId}`);
     task.cancelRequested = true;
+    task.runId = (task.runId || 0) + 1;
     task.status = 'cancelled';
     task.speed_bps = 0;
     task.eta_seconds = null;
@@ -2193,6 +2399,7 @@ class DownloadManager {
     for (const task of this.tasks.values()) {
       if (task.status === 'downloading' || task.status === 'queued') {
         task.pauseRequested = true;
+        task.runId = (task.runId || 0) + 1;
         task.status = 'paused';
         task.speed_bps = 0;
         task.eta_seconds = null;

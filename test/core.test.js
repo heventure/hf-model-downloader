@@ -53,6 +53,8 @@ function startMockServers() {
     peakInFlight: 0,
     flakyDropped: false,
     singleTruncated: false,
+    multiDrops: 0,
+    shrunkHits: 0,
     weightsBlob,
     weightsSha256: crypto.createHash('sha256').update(weightsBlob).digest('hex'),
     msBlob,
@@ -67,10 +69,17 @@ function startMockServers() {
       return;
     }
     const parsedCdn = new URL(req.url, 'http://127.0.0.1');
-    const data = state.weightsBlob;
+    const data =
+      parsedCdn.pathname === '/lfs/shrunk'
+        ? state.weightsBlob.subarray(0, state.weightsBlob.length - 676)
+        : state.weightsBlob;
     const rangeHdr = req.headers.range;
 
     const sendResponse = () => {
+      if (parsedCdn.pathname === '/lfs/shrunk') {
+        state.shrunkHits += 1;
+      }
+
       if (parsedCdn.pathname === '/lfs/truncated-single') {
         if (!state.singleTruncated && !rangeHdr) {
           state.singleTruncated = true;
@@ -84,6 +93,11 @@ function startMockServers() {
       if (rangeHdr && rangeHdr.startsWith('bytes=')) {
         const [startStr, endStr] = rangeHdr.slice(6).split('-');
         const start = Number(startStr);
+        if (start >= data.length) {
+          res.writeHead(416, { 'Content-Range': `bytes */${data.length}` });
+          res.end();
+          return;
+        }
         const end = endStr ? Math.min(data.length - 1, Number(endStr)) : data.length - 1;
         state.rangeRequests.push({ path: parsedCdn.pathname, start, end });
         const chunk = data.subarray(start, end + 1);
@@ -101,6 +115,13 @@ function startMockServers() {
           'Content-Range': `bytes ${start}-${end}/${data.length}`,
           'Content-Length': String(chunk.length),
         });
+
+        if (parsedCdn.pathname === '/lfs/multi-drop' && state.multiDrops < 6) {
+          state.multiDrops += 1;
+          res.write(chunk.subarray(0, Math.min(8192, chunk.length)));
+          setTimeout(() => res.socket.destroy(), 10);
+          return;
+        }
 
         if (parsedCdn.pathname === '/lfs/flaky-chunk' && start > 0 && !state.flakyDropped) {
           state.flakyDropped = true;
@@ -130,6 +151,15 @@ function startMockServers() {
         res.end(chunk);
         return;
       }
+
+      if (parsedCdn.pathname === '/lfs/multi-drop' && state.multiDrops < 6) {
+        state.multiDrops += 1;
+        res.writeHead(200, { 'Content-Length': String(data.length) });
+        res.write(data.subarray(0, 8192));
+        setTimeout(() => res.socket.destroy(), 10);
+        return;
+      }
+
       res.writeHead(200, { 'Content-Length': String(data.length) });
       res.end(data);
     };
@@ -216,47 +246,70 @@ function startMockServers() {
       return;
     }
 
-    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/config.json') {
+    if (
+      req.method === 'GET' &&
+      /^\/Qwen\/Qwen2\.5-7B\/resolve\/[^/]+\/config\.json$/.test(p)
+    ) {
       const buf = Buffer.from('{"model_type":"qwen"}');
       res.writeHead(200, { 'Content-Length': String(buf.length) });
       res.end(buf);
       return;
     }
 
-    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/tokenizer/vocab.txt') {
+    if (
+      req.method === 'GET' &&
+      /^\/Qwen\/Qwen2\.5-7B\/resolve\/[^/]+\/tokenizer\/vocab\.txt$/.test(p)
+    ) {
       const buf = Buffer.from('hello\nworld');
       res.writeHead(200, { 'Content-Length': String(buf.length) });
       res.end(buf);
       return;
     }
 
-    if (req.method === 'GET' && p === '/Qwen/Qwen2.5-7B/resolve/main/model-Q4_K_M.gguf') {
+    if (
+      req.method === 'GET' &&
+      /^\/Qwen\/Qwen2\.5-7B\/resolve\/[^/]+\/model-Q4_K_M\.gguf$/.test(p)
+    ) {
       res.writeHead(302, { Location: `${state.cdnBase}/lfs/model.gguf` });
       res.end();
       return;
     }
 
-    if (req.method === 'GET' && p === '/Qwen/Parallel/resolve/main/dup1.txt') {
+    if (req.method === 'GET' && /^\/Qwen\/Parallel\/resolve\/[^/]+\/dup1\.txt$/.test(p)) {
       const buf = Buffer.from('DUPLICATE_CONTENT');
       res.writeHead(200, { 'Content-Length': String(buf.length) });
       setTimeout(() => res.end(buf), 30);
       return;
     }
 
-    if (req.method === 'GET' && p === '/Qwen/Parallel/resolve/main/dup2.txt') {
+    if (req.method === 'GET' && /^\/Qwen\/Parallel\/resolve\/[^/]+\/dup2\.txt$/.test(p)) {
       const buf = Buffer.from('DUPLICATE_CONTENT');
       res.writeHead(200, { 'Content-Length': String(buf.length) });
       res.end(buf);
       return;
     }
 
-    if (req.method === 'GET' && p.startsWith('/Qwen/Parallel/resolve/main/')) {
+    if (req.method === 'GET' && /^\/Qwen\/Parallel\/resolve\/[^/]+\//.test(p)) {
       const fname = p.split('/').pop();
       if (fname === 'slow.bin') {
         res.writeHead(302, { Location: `${state.cdnBase}/lfs/slow/slow.bin` });
       } else {
         res.writeHead(302, { Location: `${state.cdnBase}/lfs/delay/${fname}` });
       }
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && /^\/Qwen\/Drift\/resolve\/([^/]+)\/model\.bin$/.test(p)) {
+      const rev = p.split('/')[4];
+      const dest = rev === commitSha ? '/lfs/drift-pinned' : '/lfs/shrunk';
+      res.writeHead(302, { Location: `${state.cdnBase}${dest}` });
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && p === '/Qwen/MultiDrop/resolve/main/drop.bin') {
+      res.writeHead(302, { Location: `${state.cdnBase}/lfs/multi-drop` });
       res.end();
       return;
     }
@@ -1179,7 +1232,6 @@ test('hf CLI default cache dir, ConfigStore migration, and hf_cache layout', asy
     }
 
     // Second revision reusing identical blob hits cache without re-downloading
-    const hitsBefore = state.hfHits.get('/Qwen/Qwen2.5-7B/resolve/main/config.json') || 0;
     const t2 = mgr.startDownload({
       repoId: 'Qwen/Qwen2.5-7B',
       source: 'huggingface',
@@ -1192,7 +1244,10 @@ test('hf CLI default cache dir, ConfigStore migration, and hf_cache layout', asy
     });
     const d2 = await waitStatus(mgr, t2.id, ['completed', 'error']);
     assert.equal(d2.status, 'completed', d2.error);
-    assert.equal(state.hfHits.get('/Qwen/Qwen2.5-7B/resolve/main/config.json') || 0, hitsBefore);
+    assert.equal(
+      state.hfHits.get(`/Qwen/Qwen2.5-7B/resolve/${state.v1CommitSha}/config.json`) || 0,
+      0
+    );
     assert.equal(fs.readFileSync(path.join(repoDir, 'refs', 'v1.0'), 'utf8'), state.v1CommitSha);
     assert.equal(
       fs.readFileSync(path.join(repoDir, 'snapshots', state.v1CommitSha, 'config.json'), 'utf8'),
@@ -1417,4 +1472,127 @@ test('Splash (macOS) hardware-aware adaptation, card suffixes, and DFlash2 compa
     ),
     null
   );
+});
+
+test('progress stability: pinned commit_sha resists mutable main updates, fails fast on size shrink, resumes .mpart at threads=1, and tolerates >5 drops with progress', async () => {
+  const { state, hubBase, cdnSrv, hubSrv } = await startMockServers();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hf-prog-'));
+  try {
+    const snapshots = [];
+    const mgr = new DownloadManager({
+      multipartMinBytes: 4096,
+      onChange: (tasks) => {
+        for (const t of tasks) {
+          snapshots.push({ id: t.id, status: t.status, downloaded: t.downloaded_bytes });
+        }
+      },
+    });
+    const size = state.weightsBlob.length;
+    const waitStatus = async (id, targets) => {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const cur = mgr.listTasks().find((t) => t.id === id);
+        if (cur && targets.includes(cur.status)) return cur;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${targets.join('/')}`);
+    };
+
+    // Scenario 1: Pinned commit_sha downloads exact file even when mutable `main` mutated size
+    const tPinned = mgr.startDownload({
+      repoId: 'Qwen/Drift',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      commitSha: state.commitSha,
+      files: [{ path: 'model.bin', size, sha256: state.weightsSha256, etag: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'pinned'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 1,
+    });
+    const dPinned = await waitStatus(tPinned.id, ['completed', 'error']);
+    assert.equal(dPinned.status, 'completed', dPinned.error);
+    assert.equal(state.hfHits.get('/Qwen/Drift/resolve/main/model.bin') || 0, 0);
+    assert.equal(
+      await computeFileSha256(
+        path.join(tmp, 'pinned', 'models--Qwen--Drift', 'snapshots', state.commitSha, 'model.bin')
+      ),
+      state.weightsSha256
+    );
+
+    // Scenario 2: Flat / unpinned download fails fast on remote size shrink without looping or wiping .part
+    state.shrunkHits = 0;
+    const partSeed = path.join(tmp, 'shrink', 'Qwen--Drift', 'model.bin.part');
+    fs.mkdirSync(path.dirname(partSeed), { recursive: true });
+    fs.writeFileSync(partSeed, state.weightsBlob.subarray(0, 1024));
+    const tShrink = mgr.startDownload({
+      repoId: 'Qwen/Drift',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'model.bin', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'shrink'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 1,
+    });
+    const dShrink = await waitStatus(tShrink.id, ['completed', 'error']);
+    assert.equal(dShrink.status, 'error');
+    assert.ok(dShrink.error.includes('远端文件大小已变更'), dShrink.error);
+    assert.equal(state.shrunkHits, 1);
+    assert.equal(fs.existsSync(partSeed), true);
+
+    // Scenario 3: 4-thread .mpart download paused and resumed at threadsPerFile=1 never regresses progress
+    const tMpart = mgr.startDownload({
+      repoId: 'Qwen/Parallel',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'slow.bin', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'mpart-1'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 4,
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    mgr.pause(tMpart.id);
+    const pMpart = await waitStatus(tMpart.id, ['paused', 'completed', 'error']);
+    assert.equal(pMpart.status, 'paused', pMpart.error);
+    const pausedBytes = pMpart.downloaded_bytes;
+    assert.ok(pausedBytes > 0);
+
+    snapshots.length = 0;
+    mgr.resume(tMpart.id, { threadsPerFile: 1 });
+    const dMpart = await waitStatus(tMpart.id, ['completed', 'error']);
+    assert.equal(dMpart.status, 'completed', dMpart.error);
+    const resumedSnaps = snapshots.filter((s) => s.id === tMpart.id);
+    assert.ok(resumedSnaps.length > 0);
+    assert.ok(resumedSnaps.every((s) => s.downloaded >= pausedBytes));
+    assert.equal(
+      await computeFileSha256(path.join(tmp, 'mpart-1', 'Qwen--Parallel', 'slow.bin')),
+      state.weightsSha256
+    );
+
+    // Scenario 4: Single-stream tolerates >5 TCP drops while forward progress is made
+    state.multiDrops = 0;
+    const tDrop = mgr.startDownload({
+      repoId: 'Qwen/MultiDrop',
+      source: 'huggingface',
+      endpoint: hubBase,
+      revision: 'main',
+      files: [{ path: 'drop.bin', size, sha256: state.weightsSha256 }],
+      downloadDir: path.join(tmp, 'drop'),
+      maxConcurrentFiles: 1,
+      threadsPerFile: 1,
+    });
+    const dDrop = await waitStatus(tDrop.id, ['completed', 'error']);
+    assert.equal(dDrop.status, 'completed', dDrop.error);
+    assert.equal(state.multiDrops, 6);
+    assert.equal(
+      await computeFileSha256(path.join(tmp, 'drop', 'Qwen--MultiDrop', 'drop.bin')),
+      state.weightsSha256
+    );
+  } finally {
+    cdnSrv.close();
+    hubSrv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
